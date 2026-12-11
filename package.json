@@ -1,0 +1,19 @@
+{
+  "name": "opencode-ab-mode",
+  "version": "1.0.0",
+  "description": "OpenCode V2 A/B Dual-Model Collaboration Plugin (Architect + Parallel Multi-Coder + Blind Review + Live TUI Watchdog)",
+  "type": "module",
+  "exports": {
+    ".": "./plugins/ab-mode/server.ts",
+    "./tui": "./plugins/ab-mode/tui.tsx",
+    "./rpc": "./plugins/ab-mode/rpc.ts"
+  },
+  "files": [
+    "plugins/ab-mode",
+    "ab-mode.example.json",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@opencode/plugin": "*"
+  }
+}

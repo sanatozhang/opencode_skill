@@ -1,0 +1,940 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { Plugin, usePlugin } from "@opencode/plugin/tui"
+import {
+  ABModeRpc,
+  type ABActivityItem,
+  type ABGetConfigOutput,
+  type ABSubagentLiveState,
+} from "./rpc.js"
+
+/**
+ * A/B Dual-Model Collaboration Plugin — TUI Live Monitor & Interactive Config Center
+ *
+ * Commands (only 2 TUI commands + 1 server `/ab` = 3 total!):
+ *   - `/ab-config` : Interactive 2-level settings & session control dialog (zero LLM tokens!)
+ *   - `/ab-watch`  : Toggle live Subagent activity split panel (`j` jump, `k` interrupt, `f` fullscreen)
+ */
+
+const PANEL_NAME = "ab-mode.watch"
+const STALE_WARN_SEC = 25
+const STALE_DANGER_SEC = 60
+
+function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  return `${min}m${rem < 10 ? "0" : ""}${rem}s`
+}
+
+function formatClock(ts: number): string {
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function agentBadge(agent: string): { label: string; color: string } {
+  if (agent === "coder") return { label: "Coder (B)", color: "#22C55E" }
+  if (agent === "coder-review") return { label: "Coder Reviewer (B 盲审)", color: "#10B981" }
+  if (agent === "architect-review") return { label: "Architect Reviewer (A 盲审)", color: "#A78BFA" }
+  return { label: agent, color: "#7C6AF5" }
+}
+
+function eventSymbol(kind: ABActivityItem["kind"]): string {
+  if (kind === "start") return "▸"
+  if (kind === "done") return "✓"
+  if (kind === "warn") return "!"
+  return "✗"
+}
+
+function approvalLabel(mode: string): string {
+  if (mode === "auto") return "auto (全自动不停顿)"
+  if (mode === "first-only") return "first-only (只看第一版方案)"
+  return "confirm (每次确认)"
+}
+
+function reviewModeLabel(mode: string): string {
+  if (mode === "hybrid") return "hybrid (主会话核对 + 终审盲审)"
+  if (mode === "fresh") return "fresh (每轮零上下文盲审)"
+  return "stateful (仅主会话带上下文审)"
+}
+
+export default Plugin.define({
+  id: "ab-mode.tui",
+  setup(context) {
+    const [itemsByChild, setItemsByChild] = createSignal<Record<string, ABSubagentLiveState>>({})
+    const [now, setNow] = createSignal(Date.now())
+    const fetchedRoots = new Set<string>()
+
+    const tickTimer = setInterval(() => setNow(Date.now()), 1000)
+
+    const rpc = context.client.rpc(ABModeRpc)
+    const unsubscribeActivity = rpc.events.on("activity", (event) => {
+      const payload = event.data as ABSubagentLiveState
+      if (!payload?.childSessionID) return
+      setItemsByChild((prev) => ({
+        ...prev,
+        [payload.childSessionID]: payload,
+      }))
+    })
+
+    const unsubscribeOpenTab = rpc.events.on("openTab", (event) => {
+      const targetDir = (event as any)?.location?.directory
+      const localDir = (context.location ?? context.data.location.default())?.directory
+      if (targetDir && localDir && targetDir !== localDir) return
+      const newSid = (event.data as { sessionID?: string })?.sessionID
+      if (!newSid) return
+      if (context.ui.tabs.enabled()) {
+        context.ui.tabs.open(newSid)
+        context.ui.tabs.focus(newSid)
+      } else {
+        context.ui.router.navigate({ type: "session", sessionID: newSid })
+      }
+    })
+
+    const ensureSnapshot = (rootSessionID: string | undefined) => {
+      if (!rootSessionID || fetchedRoots.has(rootSessionID)) return
+      fetchedRoots.add(rootSessionID)
+      void rpc
+        .snapshot({ rootSessionID })
+        .then((res) => {
+          const list = (res as { items?: ABSubagentLiveState[] })?.items ?? []
+          if (list.length === 0) return
+          setItemsByChild((prev) => {
+            const next = { ...prev }
+            for (const item of list) next[item.childSessionID] = item
+            return next
+          })
+        })
+        .catch(() => {
+          fetchedRoots.delete(rootSessionID)
+        })
+    }
+
+    const resolveSessionID = (slotSessionID?: string): string | undefined => {
+      if (slotSessionID) return slotSessionID
+      const route = context.ui.router.current() as { type?: string; sessionID?: string } | undefined
+      return route?.type === "session" ? route.sessionID : undefined
+    }
+
+    const listForRoot = (rootID: string | undefined): ABSubagentLiveState[] => {
+      if (!rootID) return []
+      return Object.values(itemsByChild())
+        .filter((it) => it.rootSessionID === rootID)
+        .sort((a, b) => {
+          if (a.status === "running" && b.status !== "running") return -1
+          if (b.status === "running" && a.status !== "running") return 1
+          return b.lastActivityAt - a.lastActivityAt
+        })
+    }
+
+    const openChildSession = (childID: string) => {
+      try {
+        context.ui.panel.close()
+      } catch {
+        // Ignore if no panel open.
+      }
+      if (context.ui.tabs.enabled()) {
+        context.ui.tabs.open(childID)
+        context.ui.tabs.focus(childID)
+      } else {
+        context.ui.router.navigate({ type: "session", sessionID: childID })
+      }
+    }
+
+    const interruptChildSession = async (childID: string) => {
+      try {
+        await context.client.session.interrupt({ sessionID: childID })
+        context.ui.toast.show({
+          title: "A/B Monitor",
+          message: `已发送中断请求给子会话 ${childID}`,
+          variant: "warning",
+          duration: 3000,
+        })
+      } catch (err) {
+        context.ui.toast.show({
+          title: "A/B Monitor",
+          message: `中断失败：${String(err)}`,
+          variant: "error",
+          duration: 4000,
+        })
+      }
+    }
+
+    const toggleWatchPanel = () => {
+      const cur = context.ui.panel.current() as { name?: string } | undefined
+      if (cur?.name === PANEL_NAME) {
+        context.ui.panel.close()
+      } else {
+        const opened = context.ui.panel.open(PANEL_NAME)
+        if (!opened) {
+          context.ui.toast.show({
+            message: "请在会话页面内打开实时监控面板",
+            variant: "warning",
+          })
+        }
+      }
+    }
+
+    // Secondary menu: pick a model from live provider catalog (plus custom input option)
+    const pickModel = async (
+      title: string,
+      currentSpec: string,
+    ): Promise<string | undefined> => {
+      const loc = context.location ?? context.data.location.default()
+      try {
+        await context.data.location.model.sync(loc)
+      } catch {
+        // Use cached list if sync fails.
+      }
+      const rawModels = (context.data.location.model.list(loc) ?? []) as Array<{
+        id: string
+        providerID: string
+        name?: string
+        status?: string
+      }>
+
+      const currentProvider = currentSpec.includes("/") ? currentSpec.split("/")[0] : ""
+      const providerPriority = (pid: string): number => {
+        if (currentProvider && pid === currentProvider) return 0
+        if (pid === "google") return 1
+        if (pid === "anthropic") return 2
+        if (pid === "openai") return 3
+        if (pid === "deepseek") return 4
+        return 10
+      }
+
+      const sorted = [...rawModels]
+        .filter((m) => m.id && m.providerID && m.status !== "deprecated")
+        .sort((a, b) => {
+          const pa = providerPriority(a.providerID)
+          const pb = providerPriority(b.providerID)
+          if (pa !== pb) return pa - pb
+          return a.id.localeCompare(b.id)
+        })
+
+      const options = sorted.map((m) => {
+        const full = `${m.providerID}/${m.id}`
+        return {
+          title: m.name ? `${m.name} (${full})` : full,
+          value: full,
+          description: full === currentSpec ? "当前选中" : undefined,
+          category: m.providerID,
+        }
+      })
+
+      options.push({
+        title: "自定义输入 (provider/model 或带 #variant)…",
+        value: "__custom__",
+        description: "例如 google/gemini-2.5-pro#high",
+        category: "其他",
+      })
+
+      const picked = await context.ui.dialog.select({
+        title,
+        current: currentSpec,
+        options,
+      })
+      if (!picked) return undefined
+      if (picked === "__custom__") {
+        const typed = await context.ui.dialog.prompt({
+          title: `${title} — 自定义模型 ID`,
+          placeholder: currentSpec,
+        })
+        return typed?.trim() || undefined
+      }
+      return picked
+    }
+
+    // Main interactive 2-level config & session control menu (`/ab-config`)
+    const openConfigMenu = async () => {
+      const sessionID = resolveSessionID()
+
+      // Loop back to main menu after applying a setting; Esc exits cleanly.
+      while (true) {
+        let data: ABGetConfigOutput
+        try {
+          data = (await rpc.getConfig(sessionID ? { sessionID } : {})) as ABGetConfigOutput
+        } catch (err) {
+          context.ui.toast.show({
+            title: "A/B Config",
+            message: `读取配置失败：${String(err)}`,
+            variant: "error",
+            duration: 4000,
+          })
+          return
+        }
+
+        const c = data.config
+        const s = data.session
+
+        const options: Array<{
+          title: string
+          value: string
+          description: string
+          category: string
+        }> = [
+          {
+            title: `Model A（规划 & Review）: ${c.modelA}`,
+            value: "modelA",
+            description: "展开选择 Model A（Architect & 盲审）",
+            category: "模型与流程",
+          },
+          {
+            title: `Model B（编码 & 盲自审）: ${c.modelB}`,
+            value: "modelB",
+            description: "展开选择 Model B（Coder & 盲自审）",
+            category: "模型与流程",
+          },
+          {
+            title: `计划审批策略: ${approvalLabel(c.planApproval)}`,
+            value: "planApproval",
+            description: "控制写完方案后是全自动、只看第一版，还是每次确认",
+            category: "模型与流程",
+          },
+          {
+            title: `默认最大轮数: ${c.defaultRounds} 轮 (上限 5，通过即止)`,
+            value: "defaultRounds",
+            description: "修改全局默认最大 A↔B 迭代轮数",
+            category: "模型与流程",
+          },
+          {
+            title: `A 侧 Review 模式: ${reviewModeLabel(c.reviewMode)}`,
+            value: "reviewMode",
+            description: "控制 Model A 是否启用无上下文独立盲审",
+            category: "模型与流程",
+          },
+          {
+            title: `B 侧无上下文盲自审: ${c.freshCoderReview ? "已开启" : "已关闭"}`,
+            value: "toggle:freshCoderReview",
+            description: "回车切换 — Coder 反思后再单开零上下文 B 盲审",
+            category: "护栏与开关",
+          },
+          {
+            title: `文件白名单硬锁 (strictScope): ${c.strictScope ? "已开启" : "已关闭"}`,
+            value: "toggle:strictScope",
+            description: "回车切换 — 拒绝 Coder 修改计划 Allowed Files 之外的文件",
+            category: "护栏与开关",
+          },
+          {
+            title: `自动卡顿巡检 (autoWatchdog): ${c.autoWatchdog ? "已开启" : "已关闭"}`,
+            value: "toggle:autoWatchdog",
+            description: "回车切换 — 子会话长时间无响应或等权限时自动唤醒 Architect 检查/恢复",
+            category: "护栏与开关",
+          },
+          {
+            title: `自然语言自动识别: ${c.autoTrigger ? "已开启" : "已关闭"}`,
+            value: "toggle:autoTrigger",
+            description: "回车切换 — 说「我们先讨论方案」自动切入 A/B 模式",
+            category: "护栏与开关",
+          },
+        ]
+
+        if (sessionID && s) {
+          options.push(
+            {
+              title: "新 Tab 开启下一个 A/B 需求（独立上下文）",
+              value: "session:newtab",
+              description: "新建独立 Session 并在新 Tab 自动打开 Architect，不污染当前任务",
+              category: "当前会话控制",
+            },
+            {
+              title: `本会话轮次管理 (当前 ${s.roundsUsed}/${s.maxRounds})`,
+              value: "session:rounds",
+              description: "展开：+1 轮 / 设为 1–5 轮 / 重置轮次开启新任务",
+              category: "当前会话控制",
+            },
+            {
+              title: "查看本会话状态与 Coder 审计",
+              value: "session:status",
+              description: s.planPath
+                ? `Plan: ${s.planPath} · 白名单 ${s.allowedFiles.length} 文件`
+                : "查看计划路径、白名单与最近一次验证/盲审记录",
+              category: "当前会话控制",
+            },
+            {
+              title: "打开 Subagent 实时监控面板 (/ab-watch)",
+              value: "session:watch",
+              description: "在右侧分屏实时查看 Coder/Reviewer 每一步工具调用",
+              category: "当前会话控制",
+            },
+            {
+              title: "切入当前 Subagent 子会话",
+              value: "session:jump",
+              description: s.coderSessionID
+                ? `跳转到子会话 ${s.coderSessionID}`
+                : "当前暂无子会话",
+              category: "当前会话控制",
+            },
+          )
+        }
+
+        const choice = await context.ui.dialog.select({
+          title: "A/B 模式设置中心 (Esc 退出)",
+          options,
+        })
+        if (!choice) return
+
+        // Handle toggles inline
+        if (choice.startsWith("toggle:")) {
+          const field = choice.slice("toggle:".length) as
+            | "freshCoderReview"
+            | "strictScope"
+            | "autoWatchdog"
+            | "autoTrigger"
+          const nextVal = !c[field]
+          await rpc.updateConfig({
+            ...(sessionID ? { sessionID } : {}),
+            [field]: nextVal,
+          })
+          context.ui.toast.show({
+            title: "A/B Config",
+            message: `${field} 已${nextVal ? "开启" : "关闭"}`,
+            variant: "success",
+            duration: 2000,
+          })
+          continue
+        }
+
+        if (choice === "modelA") {
+          const picked = await pickModel("选择 Model A（规划 & Review）", c.modelA)
+          if (picked && picked !== c.modelA) {
+            await rpc.updateConfig({ ...(sessionID ? { sessionID } : {}), modelA: picked })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `Model A 已切换为 ${picked}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "modelB") {
+          const picked = await pickModel("选择 Model B（编码 & 盲自审）", c.modelB)
+          if (picked && picked !== c.modelB) {
+            await rpc.updateConfig({ ...(sessionID ? { sessionID } : {}), modelB: picked })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `Model B 已切换为 ${picked}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "planApproval") {
+          const picked = await context.ui.dialog.select({
+            title: "选择计划审批策略 (planApproval)",
+            current: c.planApproval,
+            options: [
+              {
+                title: "first-only — 只看第一版方案（推荐）",
+                value: "first-only",
+                description: "第一版给你过眼，认可或给意见后全程自动执行不再二次停顿",
+              },
+              {
+                title: "auto — 全自动不停顿",
+                value: "auto",
+                description: "写完计划落盘后直接派发 Coder 执行与 Review 闭环",
+              },
+              {
+                title: "confirm — 每次确认",
+                value: "confirm",
+                description: "每次定稿或修改计划都停下来等待明确确认",
+              },
+            ],
+          })
+          if (picked && picked !== c.planApproval) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              planApproval: picked as "auto" | "first-only" | "confirm",
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `计划审批策略已设为 ${picked}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "defaultRounds") {
+          const picked = await context.ui.dialog.select({
+            title: "选择默认最大迭代轮数 (上限，Review 无意见即停)",
+            current: String(c.defaultRounds),
+            options: [
+              { title: "1 轮", value: "1", description: "单次实现 + Review" },
+              { title: "2 轮", value: "2", description: "最多 1 次修复迭代" },
+              { title: "3 轮（推荐）", value: "3", description: "默认平衡质量与成本" },
+              { title: "4 轮", value: "4", description: "适合较复杂多文件任务" },
+              { title: "5 轮（硬上限）", value: "5", description: "最大允许迭代轮数" },
+            ],
+          })
+          if (picked && Number(picked) !== c.defaultRounds) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              defaultRounds: Number(picked),
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `默认最大轮数已设为 ${picked}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "reviewMode") {
+          const picked = await context.ui.dialog.select({
+            title: "选择 A 侧 Review 模式 (reviewMode)",
+            current: c.reviewMode,
+            options: [
+              {
+                title: "hybrid — 混合模式（推荐）",
+                value: "hybrid",
+                description: "主会话带上下文核对 + 终审前派发无上下文盲审兜底",
+              },
+              {
+                title: "stateful — 纯带上下文",
+                value: "stateful",
+                description: "仅主会话 Architect 审，最省 Model A token",
+              },
+              {
+                title: "fresh — 每轮无上下文盲审",
+                value: "fresh",
+                description: "每轮都派发零上下文 architect-review，审查最严格",
+              },
+            ],
+          })
+          if (picked && picked !== c.reviewMode) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              reviewMode: picked as "hybrid" | "stateful" | "fresh",
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `A 侧 Review 模式已设为 ${picked}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "session:newtab") {
+          const task = await context.ui.dialog.prompt({
+            title: "新 Tab 开启下一个 A/B 需求（留空则仅打开空白 Architect Tab）",
+            placeholder: "描述你的下一个需求（可选，直接回车跳过）",
+          })
+          // If user pressed Esc (undefined), go back to config menu; empty string "" still opens new tab.
+          if (task === undefined) continue
+          try {
+            const curSess = sessionID ? context.data.session.get(sessionID) : undefined
+            const dir =
+              (curSess as any)?.location?.directory ??
+              (context.location ?? context.data.location.default())?.directory
+            const res = (await rpc.createNewSession({
+              ...(dir ? { directory: dir } : {}),
+              ...(task.trim() ? { taskText: task.trim() } : {}),
+            })) as { sessionID: string }
+            if (res?.sessionID) {
+              openChildSession(res.sessionID)
+            }
+          } catch (err) {
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `新建 A/B Tab 失败：${String(err)}`,
+              variant: "error",
+              duration: 4000,
+            })
+          }
+          return
+        }
+
+        if (choice === "session:rounds" && sessionID && s) {
+          const picked = await context.ui.dialog.select({
+            title: `本会话轮次管理 (已用 ${s.roundsUsed} / 上限 ${s.maxRounds})`,
+            options: [
+              {
+                title: "重置轮次 (0) 并开启新任务",
+                value: "reset",
+                description: "清零已用轮次、解绑旧 Coder 子会话和白名单",
+              },
+              {
+                title: "本会话上限 +1 轮 (最高 5)",
+                value: "add:1",
+                description: "触顶时临时增加 1 轮修复机会",
+              },
+              { title: "设为 1 轮", value: "set:1" },
+              { title: "设为 2 轮", value: "set:2" },
+              { title: "设为 3 轮", value: "set:3" },
+              { title: "设为 4 轮", value: "set:4" },
+              { title: "设为 5 轮", value: "set:5" },
+            ],
+          })
+          if (picked) {
+            let res: { roundsUsed: number; maxRounds: number }
+            if (picked === "reset") {
+              res = (await rpc.updateSessionRounds({
+                sessionID,
+                action: "reset",
+              })) as { roundsUsed: number; maxRounds: number }
+            } else if (picked.startsWith("add:")) {
+              res = (await rpc.updateSessionRounds({
+                sessionID,
+                action: "add",
+                value: Number(picked.slice(4)),
+              })) as { roundsUsed: number; maxRounds: number }
+            } else {
+              res = (await rpc.updateSessionRounds({
+                sessionID,
+                action: "set",
+                value: Number(picked.slice(4)),
+              })) as { roundsUsed: number; maxRounds: number }
+            }
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: `本会话轮次：${res.roundsUsed} / ${res.maxRounds}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "session:status" && s) {
+          const lines = [
+            `Model A: ${c.modelA} (reviewMode=${c.reviewMode}, planApproval=${c.planApproval})`,
+            `Model B: ${c.modelB} (freshCoderReview=${c.freshCoderReview ? "开" : "关"})`,
+            `本会话轮次: ${s.roundsUsed} / ${s.maxRounds}`,
+            `计划文档: ${s.planPath ?? "(尚未生成)"}`,
+            `文件白名单 (${s.allowedFiles.length}): ${
+              s.allowedFiles.length > 0 ? s.allowedFiles.join(", ") : "(暂无)"
+            }`,
+            "",
+            ...(s.auditLines.length > 0 ? s.auditLines : ["Coder 审计: 尚无执行记录"]),
+          ]
+          await context.ui.dialog.alert({
+            title: "A/B 当前会话状态与审计",
+            message: lines.join("\n"),
+          })
+          continue
+        }
+
+        if (choice === "session:watch") {
+          toggleWatchPanel()
+          return
+        }
+
+        if (choice === "session:jump") {
+          const list = listForRoot(sessionID)
+          const targetID = list[0]?.childSessionID ?? s?.coderSessionID
+          if (!targetID) {
+            context.ui.toast.show({
+              message: "当前会话暂无运行中或历史 Coder/Reviewer 子会话",
+              variant: "info",
+            })
+            continue
+          }
+          openChildSession(targetID)
+          return
+        }
+      }
+    }
+
+    // 1. Live compact monitor bar directly above the main session composer
+    const disposeComposerSlot = context.ui.slot({
+      append: "session.composer.top",
+      render: (slotProps: { sessionID?: string }) => {
+        const rootID = createMemo(() => resolveSessionID(slotProps?.sessionID))
+        createEffect(() => ensureSnapshot(rootID()))
+
+        const activeItems = createMemo(() =>
+          listForRoot(rootID()).filter((it) => it.status === "running"),
+        )
+
+        const topBorderColor = () => {
+          const items = activeItems()
+          if (items.length === 0) return "#22C55E"
+          if (items.some((it) => it.pendingPermissions > 0)) return "#F59E0B"
+          if (items.some((it) => it.watchdogNotified)) return "#A78BFA"
+          const maxIdle = Math.max(
+            ...items.map((it) => Math.max(0, Math.floor((now() - it.lastActivityAt) / 1000))),
+          )
+          const anyLongShell = items.some(
+            (it) => it.activeTool === "shell" || it.activeTool === "bash",
+          )
+          const dangerSec = anyLongShell ? 180 : STALE_DANGER_SEC
+          if (maxIdle >= dangerSec) return "#EF4444"
+          if (maxIdle >= STALE_WARN_SEC) return "#F59E0B"
+          return agentBadge(items[0]!.agent).color
+        }
+
+        return (
+          <Show when={activeItems().length > 0}>
+            <box
+              flexDirection="column"
+              paddingLeft={1}
+              paddingRight={1}
+              marginBottom={1}
+              border
+              borderStyle="rounded"
+              borderColor={topBorderColor()}
+            >
+              <For each={activeItems()}>
+                {(item) => {
+                  const badge = agentBadge(item.agent)
+                  const elapsed = () => formatElapsed(now() - item.startedAt)
+                  const idleSec = () => Math.max(0, Math.floor((now() - item.lastActivityAt) / 1000))
+                  const isShell = () => item.activeTool === "shell" || item.activeTool === "bash"
+                  const staleText = () => {
+                    if (item.pendingPermissions > 0) return ` 🔒 等待 ${item.pendingPermissions} 项权限审批`
+                    if (item.watchdogNotified) return ` 🔍 已自动派 Architect 巡检 (${idleSec()}s)`
+                    const s = idleSec()
+                    if (isShell()) {
+                      if (s >= 180) return ` ⏱ 长命令运行 ${s}s（将由 Architect 自动巡检）`
+                      if (s >= STALE_WARN_SEC) return ` ⏱ shell 运行中 (${s}s 无新输出)`
+                      return ` · 活跃 ${s}s 前`
+                    }
+                    if (s >= STALE_DANGER_SEC) return ` ⚠️ 已 ${s}s 无响应（Watchdog 将自动唤醒 Architect）`
+                    if (s >= STALE_WARN_SEC) return ` ⏳ ${s}s 无新动作（模型长思考中）`
+                    return ` · 活跃 ${s}s 前`
+                  }
+                  const staleColor = () => {
+                    if (item.pendingPermissions > 0) return "#F59E0B"
+                    if (item.watchdogNotified) return "#A78BFA"
+                    const s = idleSec()
+                    const dangerSec = isShell() ? 180 : STALE_DANGER_SEC
+                    if (s >= dangerSec) return "#EF4444"
+                    if (s >= STALE_WARN_SEC) return "#F59E0B"
+                    return context.theme.text.muted
+                  }
+                  const tailEvents = () => item.recentEvents.slice(-3)
+
+                  return (
+                    <box flexDirection="column">
+                      <box flexDirection="row" justifyContent="space-between">
+                        <text fg={badge.color}>
+                          {`● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件`}
+                        </text>
+                        <text fg={staleColor()}>{staleText()}</text>
+                      </box>
+                      <text fg={context.theme.text.base}>{`  ▸ ${item.currentAction}`}</text>
+                      <For each={tailEvents()}>
+                        {(ev) => (
+                          <text
+                            fg={
+                              ev.kind === "error"
+                                ? "#EF4444"
+                                : ev.kind === "warn"
+                                  ? "#F59E0B"
+                                  : context.theme.text.muted
+                            }
+                          >
+                            {`    ${eventSymbol(ev.kind)} ${formatClock(ev.time)} ${ev.label}`}
+                          </text>
+                        )}
+                      </For>
+                      <text fg={context.theme.text.muted}>
+                        {`  /ab-watch 打开实时日志分屏 ([j] 切入子会话 · [k] 中断)  ·  /ab-config 设置菜单`}
+                      </text>
+                    </box>
+                  )
+                }}
+              </For>
+            </box>
+          </Show>
+        )
+      },
+    })
+
+    // 2. Expandable live log panel (`session.panel`) opened via `/ab-watch`
+    const disposePanelSlot = context.ui.slot({
+      append: "session.panel",
+      render: (panel: any) => (
+        <Show when={panel.name === PANEL_NAME}>
+          <WatchPanel
+            panel={panel}
+            now={now}
+            listForRoot={listForRoot}
+            ensureSnapshot={ensureSnapshot}
+            onJump={openChildSession}
+            onInterrupt={interruptChildSession}
+          />
+        </Show>
+      ),
+    })
+
+    // 3. Register ONLY 2 TUI commands: `/ab-config` (interactive 2-level menu) & `/ab-watch`
+    const disposeAppSlot = context.ui.slot({
+      append: "app",
+      render: () => {
+        context.keymap.layer(() => ({
+          mode: "global",
+          priority: 10,
+          commands: [
+            {
+              id: "ab-mode.config",
+              title: "A/B 模式设置中心（交互式二级菜单）",
+              group: "A/B Mode",
+              palette: true,
+              slash: { name: "ab-config" },
+              run: () => void openConfigMenu(),
+            },
+            {
+              id: "ab-mode.watch",
+              title: "A/B Subagent 实时监控面板",
+              group: "A/B Mode",
+              palette: true,
+              slash: { name: "ab-watch" },
+              run: () => toggleWatchPanel(),
+            },
+          ],
+        }))
+        return null
+      },
+    })
+
+    return () => {
+      clearInterval(tickTimer)
+      unsubscribeActivity()
+      unsubscribeOpenTab()
+      disposeComposerSlot()
+      disposePanelSlot()
+      disposeAppSlot()
+    }
+  },
+})
+
+function WatchPanel(props: {
+  panel: any
+  now: () => number
+  listForRoot: (rootID: string | undefined) => ABSubagentLiveState[]
+  ensureSnapshot: (rootID: string | undefined) => void
+  onJump: (childID: string) => void
+  onInterrupt: (childID: string) => Promise<void>
+}) {
+  const context = usePlugin()
+  createEffect(() => props.ensureSnapshot(props.panel.sessionID))
+
+  // Automatically grab keyboard focus when the panel opens so j / k / f / q work immediately!
+  onMount(() => {
+    try {
+      props.panel.focus?.()
+    } catch {
+      // Ignore if host rejects focus.
+    }
+  })
+
+  const items = createMemo(() => props.listForRoot(props.panel.sessionID))
+  const primary = createMemo(() => items()[0])
+
+  context.keymap.layer(() => ({
+    commands: [
+      {
+        id: "ab-mode.panel.close",
+        title: "关闭监控面板",
+        bind: "q",
+        run: () => props.panel.close(),
+      },
+      {
+        id: "ab-mode.panel.fullscreen",
+        title: "切换全屏",
+        bind: "f",
+        run: () => props.panel.toggleFullscreen(),
+      },
+      {
+        id: "ab-mode.panel.jump",
+        title: "切入子会话",
+        bind: "j",
+        run: () => {
+          const t = primary()
+          if (t) {
+            props.onJump(t.childSessionID)
+          } else {
+            context.ui.toast.show({ message: "当前没有可切入的子会话", variant: "info" })
+          }
+        },
+      },
+      {
+        id: "ab-mode.panel.interrupt",
+        title: "中断当前子会话",
+        bind: "k",
+        run: () => {
+          const t = primary()
+          if (t && t.status === "running") {
+            void props.onInterrupt(t.childSessionID)
+          } else {
+            context.ui.toast.show({ message: "当前没有运行中的子会话", variant: "info" })
+          }
+        },
+      },
+    ],
+  }))
+
+  onCleanup(() => {})
+
+  return (
+    <box flexDirection="column" padding={1}>
+      <text fg="#7C6AF5">
+        {`══ A/B Subagent 实时监控面板 ${props.panel.focused ? "[已聚焦]" : "[点击面板激活快捷键]"} ══`}
+      </text>
+      <text fg={context.theme.text.muted}>
+        {"快捷键: [j] 切入子会话  [k] 中断卡死子会话  [f] 全屏  [q/Esc] 关闭"}
+      </text>
+      <Show
+        when={items().length > 0}
+        fallback={
+          <text fg={context.theme.text.muted}>
+            {"\n当前会话暂无 Coder / Reviewer 子会话活动记录。派发任务后将实时刷新每一步工具调用。"}
+          </text>
+        }
+      >
+        <For each={items()}>
+          {(item) => {
+            const badge = agentBadge(item.agent)
+            const elapsed = () => formatElapsed(props.now() - item.startedAt)
+            const idleSec = () =>
+              Math.max(0, Math.floor((props.now() - item.lastActivityAt) / 1000))
+            const statusTag = () =>
+              item.status === "running"
+                ? `RUNNING ${elapsed()} (活跃 ${idleSec()}s 前)`
+                : item.status === "error"
+                  ? "STOPPED/ERROR"
+                  : "DONE"
+            return (
+              <box flexDirection="column" marginTop={1}>
+                <text fg={badge.color}>
+                  {`${badge.label}${item.taskLabel ? ` [${item.taskLabel}]` : ""} · ${item.model} · ${statusTag()}`}
+                </text>
+                <text fg={context.theme.text.muted}>
+                  {`Session: ${item.childSessionID} · Round ${item.round}/${item.maxRounds} · ${item.stepCount} steps · ${item.editedCount} files edited`}
+                </text>
+                <text fg={context.theme.text.base}>{`当前: ${item.currentAction}`}</text>
+                <For each={item.recentEvents.slice(-15)}>
+                  {(ev) => (
+                    <text
+                      fg={
+                        ev.kind === "error"
+                          ? "#EF4444"
+                          : ev.kind === "warn"
+                            ? "#F59E0B"
+                            : context.theme.text.muted
+                      }
+                    >
+                      {`  ${eventSymbol(ev.kind)} ${formatClock(ev.time)} ${ev.label}`}
+                    </text>
+                  )}
+                </For>
+              </box>
+            )
+          }}
+        </For>
+      </Show>
+    </box>
+  )
+}
