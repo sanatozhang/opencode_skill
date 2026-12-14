@@ -105,14 +105,18 @@ cp ab-mode.example.json ~/.config/opencode/ab-mode.json
 | `modelA` | `google/gemini-2.5-pro` | Architect 与 Architect Blind Reviewer 模型 |
 | `modelB` | `deepseek/deepseek-chat` | Coder、Coder Blind Reviewer 与 Plan Impl Reviewer 模型 |
 | `planReviewModel` | `""` | 可选第三模型（Model C）；留空默认 `A + B` 盲审，设置后自动切换为 `C + B` |
-| `planReviewMode` | `"auto"` | 方案盲审触发时机：`auto`（有效代码改动 ≥100 行自动盲审）/ `always` / `off` |
+| `planReviewMode` | `"auto"` | 方案盲审触发时机：`auto`（有效代码改动 ≥150 行自动盲审）/ `always` / `off` |
 | `defaultRounds` | `3` | 单任务默认最大迭代轮数（1–20，软上限，用户回复继续自动扩容） |
 | `autoTrigger` | `true` | 自然语言提到「讨论方案/架构」时自动切入 A/B 模式 |
 | `planApproval` | `"first-only"` | 计划审批策略：`first-only` / `auto` / `confirm` |
 | `reviewMode` | `"hybrid"` | Model A 复核模式：`hybrid` / `fresh` / `stateful` |
-| `freshCoderReview` | `true` | Model B 交付前是否启用零上下文 `coder-review` |
+| `freshCoderReview` | `false` | Model B 交付前是否启用零上下文 `coder-review` |
 | `strictScope` | `false` | 是否开启 Plan 文件白名单硬拦截 |
 | `autoWatchdog` | `true` | 后台 Watchdog 自动巡检卡死/待授权子 Agent |
+| `primarySkills` | `[]` | A/B 模式下 Architect / Investigator 仍可加载的 skill id 白名单（默认全部隐藏） |
+
+> **Context 瘦身**：A/B 模式的所有 agent 默认 `deny` 全部 skill（不再注入 74 个 skill 的目录，约 3 万字符）；`coder` 与 4 个盲审子 Agent 额外按 `<server>_*` 禁掉全部 MCP 工具，以及 `ab_*` 控制工具。实测 coder 首轮输入约 7k token。**注意不要直接 deny `execute`**：关掉 codemode 后 host 会把所有 MCP 工具平铺成独立工具，实测 coder 输入会涨到 77k token。确实需要某个 skill 时，把它的 id 加进 `primarySkills`。
+> 模型 `#variant` 只会追加到 `opencode.json` 里 `models.<id>.variants` 声明过的模型上，避免对不支持 reasoning variant 的模型拼出无效 model id。
 
 ### `focus-recap` (`~/.config/opencode/focus-recap.json`，可选，默认全开)
 

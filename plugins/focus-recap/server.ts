@@ -11,7 +11,10 @@ import {
   type RecapEntryPayload,
 } from "./rpc.js"
 import {
+  classifyVerifyRun,
+  cleanAnchorText,
   decideAnchorUpdate,
+  isVerifyShellCommand,
   parseModelRef,
   readSmallModelFromConfigs,
   strongerOutcome,
@@ -109,21 +112,6 @@ interface SessionMeta {
 
 const TRIVIAL_PROMPT_RE =
   /^(?:ok|okay|yes|yep|yeah|sure|go|continue|done|lgtm|approved|y|n|no|1|2|3|好|好的|行|可以|同意|继续|开始|按推荐|按这个来|没问题|确认|是的|对|嗯|谢谢|thanks|thx)[\s!！。.?？,，]*$/i
-
-const VERIFY_CMD_RE =
-  /\b(pytest|unittest|jest|vitest|mocha|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|cargo\s+test|go\s+test|swift\s+test|gradle\w*\s+.*test|mvn\s+test|tsc\b|eslint\b|ruff\b|mypy\b|flake8\b|lint-imports|npm\s+run\s+(?:build|lint|typecheck|check|test)|pnpm\s+(?:build|lint|typecheck|test)|cargo\s+(?:check|clippy|build)|go\s+(?:build|vet)|xcodebuild|assert\b|curl\b.*health|launchctl\s+list)\b/i
-
-/** Verify tools only count at the START of a simple command (not `cat jest.config.js` / `grep pytest`). */
-function isVerifyShellCommand(cmd: string): boolean {
-  const unquoted = cmd.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""')
-  return unquoted.split(/\|\||&&|[;|&\n]/).some((seg) => {
-    const s = seg
-      .trim()
-      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
-      .replace(/^(?:(?:sudo|time|env|npx|bunx|pnpx|uvx|uv\s+run|poetry\s+run|python[0-9.]*\s+-m)\s+)+/, "")
-    return s.length > 0 && s.search(VERIFY_CMD_RE) === 0
-  })
-}
 
 function loadConfig(): FocusRecapConfigPayload {
   try {
@@ -457,7 +445,7 @@ function parsePlanMarkdown(planPath: string): {
     for (const rawLine of lines) {
       const line = rawLine.trim()
       if (!title && line.startsWith("# ")) {
-        title = cleanSingleLine(line.slice(2), 72)
+        title = cleanSingleLine(cleanAnchorText(line.slice(2)), 72)
         continue
       }
       if (/^#{2,3}\s+/.test(line)) {
@@ -473,7 +461,7 @@ function parsePlanMarkdown(planPath: string): {
       }
       const bullet = line.match(/^[-*•]\s+(.+)/)
       if (bullet) {
-        const item = cleanSingleLine(bullet[1], 76)
+        const item = cleanSingleLine(cleanAnchorText(bullet[1]), 76)
         if (!item) continue
         if (section === "goal" && goals.length < 4) goals.push(item)
         else if (section === "out" && outOfScope.length < 3) outOfScope.push(item)
@@ -498,6 +486,7 @@ export default Plugin.define({
     const runningRoots = new Set<string>()
     const syncedAnchorHashBySession = new Map<string, string>()
     const recapInFlight = new Set<string>()
+    const recapRerun = new Map<string, { outcome: RecapOutcome; force: boolean; turn: TurnTracker | undefined }>()
     const anchorInFlight = new Set<string>()
     /** Anchor fingerprint last delivered to each child session via its subagent prompt. */
     const childAnchorHash = new Map<string, string>()
@@ -555,6 +544,35 @@ export default Plugin.define({
       } catch {
         // Non-fatal.
       }
+    }
+
+    /**
+     * Serialized read-modify-write of a root's stored data. Every writer goes through here, so a slow
+     * writer (e.g. recap awaiting the session transcript) can no longer overwrite a concurrent anchor
+     * change such as a manual `/focus` lock with its stale copy.
+     */
+    const storeLocks = new Map<string, Promise<unknown>>()
+    const updateStored = <T>(
+      rootSessionID: string,
+      mutate: (data: StoredSessionData) => T | { skipSave: true; value: T },
+    ): Promise<T> => {
+      const prev = storeLocks.get(rootSessionID) ?? Promise.resolve()
+      const next = prev
+        .catch(() => {})
+        .then(async () => {
+          const data = await getStored(rootSessionID)
+          const out = mutate(data) as any
+          if (out && typeof out === "object" && out.skipSave === true) return out.value as T
+          await saveStored(rootSessionID, data)
+          return out as T
+        })
+      storeLocks.set(rootSessionID, next)
+      void next
+        .catch(() => {})
+        .then(() => {
+          if (storeLocks.get(rootSessionID) === next) storeLocks.delete(rootSessionID)
+        })
+      return next
     }
 
     const resolveSessionMeta = async (sessionID: string, force = false): Promise<SessionMeta> => {
@@ -895,12 +913,15 @@ export default Plugin.define({
 
         if (!nextAnchor) return
 
-        const freshStored = await getStored(rootSessionID)
-        if (!forceRefresh && freshStored.anchor?.locked) return
-        if (anchorFingerprint(freshStored.anchor) === anchorFingerprint(nextAnchor)) return
-
-        freshStored.anchor = nextAnchor
-        await saveStored(rootSessionID, freshStored)
+        const changed = await updateStored(rootSessionID, (fresh) => {
+          if (!forceRefresh && fresh.anchor?.locked) return { skipSave: true as const, value: false }
+          if (anchorFingerprint(fresh.anchor) === anchorFingerprint(nextAnchor)) {
+            return { skipSave: true as const, value: false }
+          }
+          fresh.anchor = nextAnchor
+          return true
+        })
+        if (!changed) return
         // Entry rewrite is deferred to the next turn boundary if a turn is running.
         await syncRootAnchorAtBoundary(rootSessionID)
         await emitState(rootSessionID)
@@ -911,26 +932,30 @@ export default Plugin.define({
 
     const syncPlanToFocusAnchor = async (rootSessionID: string, planPath: string): Promise<void> => {
       if (!config.enabled || !config.focusEnabled) return
-      const stored = await getStored(rootSessionID)
-      // Respect user's manually locked topic
-      if (stored.anchor?.locked && stored.anchor.source === "manual") return
-
       const parsed = parsePlanMarkdown(planPath)
       if (!parsed || !parsed.title) return
 
-      const nextAnchor: FocusAnchorPayload = {
-        topic: parsed.title,
-        constraints: parsed.goals.length > 0 ? parsed.goals : stored.anchor?.constraints ?? [],
-        outOfScope:
-          parsed.outOfScope.length > 0 ? parsed.outOfScope : stored.anchor?.outOfScope ?? [],
-        locked: false,
-        source: "plan",
-        updatedAt: Date.now(),
-      }
-      if (anchorFingerprint(stored.anchor) === anchorFingerprint(nextAnchor)) return
-
-      stored.anchor = nextAnchor
-      await saveStored(rootSessionID, stored)
+      const changed = await updateStored(rootSessionID, (stored) => {
+        // Respect user's manually locked topic
+        if (stored.anchor?.locked && stored.anchor.source === "manual") {
+          return { skipSave: true as const, value: false }
+        }
+        const nextAnchor: FocusAnchorPayload = {
+          topic: parsed.title,
+          constraints: parsed.goals.length > 0 ? parsed.goals : stored.anchor?.constraints ?? [],
+          outOfScope:
+            parsed.outOfScope.length > 0 ? parsed.outOfScope : stored.anchor?.outOfScope ?? [],
+          locked: false,
+          source: "plan",
+          updatedAt: Date.now(),
+        }
+        if (anchorFingerprint(stored.anchor) === anchorFingerprint(nextAnchor)) {
+          return { skipSave: true as const, value: false }
+        }
+        stored.anchor = nextAnchor
+        return true
+      })
+      if (!changed) return
       await syncRootAnchorAtBoundary(rootSessionID)
       await emitState(rootSessionID)
     }
@@ -1024,7 +1049,17 @@ export default Plugin.define({
       turnOverride?: TurnTracker,
     ): Promise<void> => {
       if (!config.enabled || !config.recapEnabled) return
-      if (recapInFlight.has(rootSessionID)) return
+      if (recapInFlight.has(rootSessionID)) {
+        // Previously dropped silently: a turn that ended while the last recap's helper call (<=18s)
+        // was still running never got a recap. Queue one re-run (latest turn, most severe outcome).
+        const queued = recapRerun.get(rootSessionID)
+        recapRerun.set(rootSessionID, {
+          outcome: strongerOutcome(queued?.outcome, outcome),
+          force: force || Boolean(queued?.force),
+          turn: turnOverride ?? queued?.turn,
+        })
+        return
+      }
       recapInFlight.add(rootSessionID)
 
       try {
@@ -1204,17 +1239,19 @@ export default Plugin.define({
           summarizing: true,
         }
 
-        stored.lastRecappedMessageID = assistantID
-        const existingIdx = stored.history.findIndex((h) => h.id === assistantID)
-        if (existingIdx >= 0) {
-          stored.history[existingIdx] = entry
-        } else {
-          stored.history.unshift(entry)
-          if (stored.history.length > MAX_HISTORY_ITEMS) {
-            stored.history.length = MAX_HISTORY_ITEMS
+        // Re-read inside the lock: `stored` was loaded before the transcript fetch, and saving it back
+        // wholesale used to revert anchor changes (e.g. a manual /focus lock) made in the meantime.
+        await updateStored(rootSessionID, (fresh) => {
+          fresh.lastRecappedMessageID = assistantID
+          const existingIdx = fresh.history.findIndex((h) => h.id === assistantID)
+          if (existingIdx >= 0) {
+            fresh.history[existingIdx] = entry
+          } else {
+            fresh.history.unshift(entry)
+            if (fresh.history.length > MAX_HISTORY_ITEMS) fresh.history.length = MAX_HISTORY_ITEMS
           }
-        }
-        await saveStored(rootSessionID, stored)
+          return true
+        })
         await emitState(rootSessionID)
 
         // Stage 2: Out-of-band concise AI summary (~1s, zero main-session pollution)
@@ -1240,9 +1277,9 @@ export default Plugin.define({
 
         const raw = await generateHelperText(rootSessionID, recapPrompt)
         const parsed = raw ? extractJsonObject(raw) : null
-        const latestStored = await getStored(rootSessionID)
-        const target = latestStored.history.find((h) => h.id === assistantID)
-        if (target) {
+        const updated = await updateStored(rootSessionID, (latestStored) => {
+          const target = latestStored.history.find((h) => h.id === assistantID)
+          if (!target) return { skipSave: true as const, value: false }
           if (parsed) {
             if (typeof parsed.summary === "string" && parsed.summary.trim()) {
               target.summary = cleanSingleLine(parsed.summary, 72)
@@ -1267,11 +1304,16 @@ export default Plugin.define({
             }
           }
           target.summarizing = false
-          await saveStored(rootSessionID, latestStored)
-          await emitState(rootSessionID)
-        }
+          return true
+        })
+        if (updated) await emitState(rootSessionID)
       } finally {
         recapInFlight.delete(rootSessionID)
+        const rerun = recapRerun.get(rootSessionID)
+        if (rerun) {
+          recapRerun.delete(rootSessionID)
+          void generateRecapForRoot(rootSessionID, rerun.outcome, rerun.force, rerun.turn)
+        }
       }
     }
 
@@ -1291,24 +1333,24 @@ export default Plugin.define({
       setFocus: async ({ sessionID, topic, constraints, outOfScope, lock }) => {
         const meta = await resolveSessionMeta(sessionID)
         const rootID = meta.rootSessionID
-        const stored = await getStored(rootID)
         const cleanedTopic = cleanSingleLine(topic, 80)
-        const nextAnchor: FocusAnchorPayload = {
-          topic: cleanedTopic,
-          constraints:
-            constraints !== undefined
-              ? normalizeStringArray(constraints, 4, 80)
-              : stored.anchor?.constraints ?? [],
-          outOfScope:
-            outOfScope !== undefined
-              ? normalizeStringArray(outOfScope, 3, 80)
-              : stored.anchor?.outOfScope ?? [],
-          locked: lock ?? true,
-          source: "manual",
-          updatedAt: Date.now(),
-        }
-        stored.anchor = nextAnchor
-        await saveStored(rootID, stored)
+        await updateStored(rootID, (stored) => {
+          stored.anchor = {
+            topic: cleanedTopic,
+            constraints:
+              constraints !== undefined
+                ? normalizeStringArray(constraints, 4, 80)
+                : stored.anchor?.constraints ?? [],
+            outOfScope:
+              outOfScope !== undefined
+                ? normalizeStringArray(outOfScope, 3, 80)
+                : stored.anchor?.outOfScope ?? [],
+            locked: lock ?? true,
+            source: "manual",
+            updatedAt: Date.now(),
+          }
+          return true
+        })
         await syncRootAnchorAtBoundary(rootID)
         const state = await emitState(rootID)
         return { state }
@@ -1316,11 +1358,11 @@ export default Plugin.define({
       addFocusRule: async ({ sessionID, kind, rule }) => {
         const meta = await resolveSessionMeta(sessionID)
         const rootID = meta.rootSessionID
-        const stored = await getStored(rootID)
         const cleanedRule = cleanSingleLine(rule, 80)
         if (!cleanedRule) {
           return { state: await buildSessionState(rootID) }
         }
+        await updateStored(rootID, (stored) => {
         const base: FocusAnchorPayload = stored.anchor ?? {
           topic: cleanSingleLine(meta.title || cleanedRule, 72),
           constraints: [],
@@ -1346,7 +1388,8 @@ export default Plugin.define({
           updatedAt: Date.now(),
         }
         stored.anchor = nextAnchor
-        await saveStored(rootID, stored)
+        return true
+        })
         await syncRootAnchorAtBoundary(rootID)
         const state = await emitState(rootID)
         return { state }
@@ -1361,18 +1404,14 @@ export default Plugin.define({
       clearFocus: async ({ sessionID, unlockOnly }) => {
         const meta = await resolveSessionMeta(sessionID)
         const rootID = meta.rootSessionID
-        const stored = await getStored(rootID)
-        if (unlockOnly && stored.anchor) {
-          stored.anchor = {
-            ...stored.anchor,
-            locked: false,
-            updatedAt: Date.now(),
+        await updateStored(rootID, (stored) => {
+          if (unlockOnly && stored.anchor) {
+            stored.anchor = { ...stored.anchor, locked: false, updatedAt: Date.now() }
+          } else {
+            stored.anchor = null
           }
-          await saveStored(rootID, stored)
-        } else {
-          stored.anchor = null
-          await saveStored(rootID, stored)
-        }
+          return true
+        })
         await syncRootAnchorAtBoundary(rootID)
         const turn = activeTurns.get(rootID)
         if (turn) {
@@ -1616,9 +1655,15 @@ export default Plugin.define({
           const cmd = String(event?.input?.command ?? "")
           if (isVerifyShellCommand(cmd)) {
             const exitCode = extractShellExitCode(event?.result)
-            const passed =
-              event?.status === "completed" && (exitCode === undefined || exitCode === 0)
-            turn.verifyCommands.push({ cmd: cleanSingleLine(cmd, 80), passed })
+            const output =
+              typeof event?.result?.content === "string"
+                ? event.result.content
+                : Array.isArray(event?.result?.content)
+                  ? event.result.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n")
+                  : ""
+            // Masked exit codes (`pytest | tail`) are no longer reported as a pass.
+            const passed = classifyVerifyRun(cmd, exitCode, event?.status === "completed", output)
+            if (passed !== undefined) turn.verifyCommands.push({ cmd: cleanSingleLine(cmd, 80), passed })
           }
         }
 
@@ -1653,6 +1698,34 @@ export default Plugin.define({
         // Never break tool execution.
       }
     })
+
+    // Long-lived servers see many sessions: bound the per-session maps (Map keeps insertion order,
+    // so dropping the oldest keys is a cheap LRU-ish prune). Turns idle > 6h are stale.
+    const MAX_TRACKED_SESSIONS = 300
+    const TURN_STALE_MS = 6 * 60 * 60 * 1000
+    const pruneMap = (m: Map<string, unknown>) => {
+      const excess = m.size - MAX_TRACKED_SESSIONS
+      if (excess <= 0) return
+      let i = 0
+      for (const key of m.keys()) {
+        if (i++ >= excess) break
+        if (runningRoots.has(key) || recapInFlight.has(key)) continue
+        m.delete(key)
+      }
+    }
+    const pruneTimer = setInterval(() => {
+      const now = Date.now()
+      for (const [sid, turn] of activeTurns) {
+        if (!runningRoots.has(sid) && now - turn.startedAt > TURN_STALE_MS) activeTurns.delete(sid)
+      }
+      pruneMap(sessionMetaCache)
+      pruneMap(activeTurns)
+      pruneMap(syncedAnchorHashBySession)
+      pruneMap(childAnchorHash)
+      pruneMap(lastCloseAt)
+      if (disabledCleanupDone.size > MAX_TRACKED_SESSIONS) disabledCleanupDone.clear()
+    }, 10 * 60 * 1000)
+    ;(pruneTimer as any).unref?.()
 
     // 6. Subscribe to server events: strictly filtered by `isOwnedByThisLocation`
     const eventController = new AbortController()
@@ -1750,6 +1823,7 @@ export default Plugin.define({
 
     return () => {
       eventController.abort()
+      clearInterval(pruneTimer)
       for (const p of pendingRecap.values()) clearTimeout(p.timer)
       pendingRecap.clear()
     }

@@ -230,3 +230,104 @@ test("formatDurationMs formats seconds and minutes cleanly", () => {
   assert.equal(formatDurationMs(65_000), "1m05s")
   assert.equal(formatDurationMs(600_000), "10m00s")
 })
+
+// ---- Review-fix coverage (verify detection, masked pipes, plan paths, variants, budgets) ----
+import {
+  classifyVerifyRun,
+  collectDeclaredVariants,
+  looksLikeVerifyTool,
+  normalizeVerifySegment,
+  verifyExitMaskedByPipe,
+} from "../plugins/ab-mode/lib.ts"
+
+test("normalizeVerifySegment / looksLikeVerifyTool: venv paths, env vars and wrappers", () => {
+  assert.equal(normalizeVerifySegment(".venv/bin/python -m pytest -q"), "python -m pytest -q")
+  assert.equal(normalizeVerifySegment("CI=1 timeout 300 npx vitest run"), "npx vitest run")
+  assert.ok(looksLikeVerifyTool(".venv/bin/python -m pytest tests/"))
+  assert.ok(looksLikeVerifyTool(".venv/bin/pytest -x"))
+  assert.ok(looksLikeVerifyTool("timeout 600 pytest -q"))
+  assert.ok(looksLikeVerifyTool("cd app && ./gradlew test"))
+  assert.ok(!looksLikeVerifyTool("ls -la .venv/bin"))
+  assert.ok(!looksLikeVerifyTool("cat pytest.ini"))
+})
+
+test("verifyExitMaskedByPipe: only non-final verify stages without pipefail", () => {
+  assert.ok(verifyExitMaskedByPipe("pytest -q | tail -20"))
+  assert.ok(verifyExitMaskedByPipe("cd x && npm test 2>&1 | head -50"))
+  assert.ok(!verifyExitMaskedByPipe("set -o pipefail; pytest -q | tail -20"))
+  assert.ok(!verifyExitMaskedByPipe("pytest -q || echo failed"))
+  assert.ok(!verifyExitMaskedByPipe("git diff | cat && pytest -q"))
+})
+
+test("classifyVerifyRun: output failure wins, masked pass needs a pass signature", () => {
+  const run = (command: string, exitCode: number | undefined, output: string, toolFailed = false) =>
+    classifyVerifyRun({ command, exitCode, toolFailed, output })
+  assert.equal(run("pytest -q", 0, "12 passed in 1.2s"), "passed")
+  assert.equal(run("pytest -q", 1, "1 failed"), "failed")
+  assert.equal(run("pytest -q || true", 0, "FAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed, 3 passed"), "failed")
+  assert.equal(run("pytest -q | tail -5", 0, "3 passed in 0.4s"), "passed")
+  assert.equal(run("pytest -q | tail -5", 0, "collected 0 items"), "unknown")
+  assert.equal(run("npx tsc --noEmit | head", 0, "src/a.ts(3,1): error TS2304: Cannot find name 'x'."), "failed")
+  assert.equal(run("pytest -q", undefined, "", true), "failed")
+})
+
+test("parseAllowedFilesFromPlanContent: drops symbols/prose, expands real dirs", () => {
+  const plan = [
+    "## Allowed Files",
+    "- `src/app/main.ts`",
+    "- `TemplateBriefComposer.Compose` (symbol)",
+    "- `if/elif` branch",
+    "- `foo(bar)`",
+    "- `src/components` — directory",
+    "- `docs/*.md`",
+    "- `Makefile`",
+    "- `.env.example`",
+    "- `Foo::bar`",
+  ].join("\n")
+  const stat = (p: string) => (p === "src/components" ? "dir" : undefined) as "dir" | undefined
+  const files = parseAllowedFilesFromPlanContent(plan, stat)
+  assert.deepEqual(
+    files.sort(),
+    ["src/app/main.ts", "src/components/**", "docs/*.md", "Makefile", ".env.example"].sort(),
+  )
+})
+
+test("collectDeclaredVariants + applyDefaultVariant gating: never invent an undeclared variant", () => {
+  const declared = collectDeclaredVariants([
+    { providers: { google: { models: { "gemini-4-neon": { variants: { high: {}, low: {} } } } } } },
+    { provider: { "llm-v2": { models: { "deepseek-v4.1-flash-1017": {} } } } },
+    null,
+    "junk",
+  ])
+  assert.deepEqual([...(declared.get("google/gemini-4-neon") ?? [])].sort(), ["high", "low"])
+  assert.equal(declared.has("llm-v2/deepseek-v4.1-flash-1017"), false)
+  const supports = (spec: string, v: string) => declared.get(spec)?.has(v) ?? false
+  assert.equal(applyDefaultVariant("google/gemini-4-neon", "high", supports), "google/gemini-4-neon#high")
+  assert.equal(applyDefaultVariant("google/gemini-4-neon", "max", supports), "google/gemini-4-neon")
+  assert.equal(applyDefaultVariant("llm-v2/deepseek-v4.1-flash-1017", "high", supports), "llm-v2/deepseek-v4.1-flash-1017")
+  assert.equal(applyDefaultVariant("google/gemini-4-neon#low", "high", supports), "google/gemini-4-neon#low")
+})
+
+test("EFFORT_PRESETS: reviewer wall-clock budget grows with effort", () => {
+  const { low, medium, high } = EFFORT_PRESETS
+  assert.ok(low.reviewTimeBudgetMs > 0)
+  assert.ok(low.reviewTimeBudgetMs < medium.reviewTimeBudgetMs)
+  assert.ok(medium.reviewTimeBudgetMs < high.reviewTimeBudgetMs)
+})
+
+import { collectMcpServerNames, mcpToolDenyRules } from "../plugins/ab-mode/lib.ts"
+
+test("collectMcpServerNames + mcpToolDenyRules: V2/V1 shapes, sanitized prefixes, never deny execute", () => {
+  const names = collectMcpServerNames([
+    { mcp: { servers: { linear: {}, "voc-portal": {} } } },
+    { mcp: { slack: { type: "local" } } },
+    {},
+  ])
+  assert.deepEqual(names.sort(), ["linear", "slack", "voc-portal"])
+  const actions = mcpToolDenyRules(names).map((r) => r.action)
+  for (const a of ["linear_*", "voc-portal_*", "voc_portal_*", "slack.*", "opencode_*", "opencode.*"]) {
+    assert.ok(actions.includes(a), a)
+  }
+  assert.ok(!actions.includes("execute"))
+  assert.ok(!actions.some((a) => a === "*" || a === "*_*"))
+})

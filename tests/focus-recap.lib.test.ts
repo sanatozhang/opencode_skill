@@ -52,3 +52,25 @@ test("decideAnchorUpdate: force refresh and first anchor always replace", () => 
   assert.equal(decideAnchorUpdate(null, { topic: "首个主题" }, false).action, "replace")
   assert.equal(decideAnchorUpdate(auto, { pivot: false, topic: "补充约束" }, false).action, "replace")
 })
+
+import { classifyVerifyRun, cleanAnchorText, isVerifyShellCommand } from "../plugins/focus-recap/lib.ts"
+
+test("focus-recap isVerifyShellCommand: venv / timeout wrappers count", () => {
+  assert.ok(isVerifyShellCommand(".venv/bin/python -m pytest -q"))
+  assert.ok(isVerifyShellCommand("timeout 300 npm test"))
+  assert.ok(!isVerifyShellCommand("cat package.json"))
+})
+
+test("focus-recap classifyVerifyRun: masked pipes are not blind passes", () => {
+  assert.equal(classifyVerifyRun("pytest -q", 0, true, "5 passed"), true)
+  assert.equal(classifyVerifyRun("pytest -q", 2, true, ""), false)
+  assert.equal(classifyVerifyRun("pytest -q | tail", 0, true, "1 failed, 4 passed"), false)
+  assert.equal(classifyVerifyRun("pytest -q | tail", 0, true, "4 passed"), true)
+  assert.equal(classifyVerifyRun("pytest -q | tail", 0, true, "no summary"), undefined)
+  assert.equal(classifyVerifyRun("pytest -q", undefined, false, ""), false)
+})
+
+test("cleanAnchorText strips markdown emphasis and plan labels", () => {
+  assert.equal(cleanAnchorText("**Execution Plan:** fix the   login flow"), "fix the login flow")
+  assert.equal(cleanAnchorText("修复方案：__只改__ auth 模块"), "只改 auth 模块")
+})

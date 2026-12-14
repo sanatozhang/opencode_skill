@@ -11,5 +11,6 @@
   "freshCoderReview": false,
   "autoWatchdog": true,
   "reviewMode": "hybrid",
-  "planApproval": "first-only"
+  "planApproval": "first-only",
+  "primarySkills": []
 }

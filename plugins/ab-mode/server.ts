@@ -9,7 +9,10 @@ import {
   HARD_MIN_ROUNDS,
   TEMP_WRITE_ROOTS,
   applyDefaultVariant,
-  classifyExitCode,
+  classifyVerifyRun,
+  collectDeclaredVariants,
+  collectMcpServerNames,
+  mcpToolDenyRules,
   extractSessionIDFromText,
   formatDurationMs,
   isSessionIDLike,
@@ -22,6 +25,7 @@ import {
   parseVerifyCommandsFromPlanContent,
   readPlanFile,
   type ABEffort,
+  type PathKind,
   type VerifyOutcome,
 } from "./lib.js"
 
@@ -122,6 +126,7 @@ const DEFAULT_CONFIG: ABConfig = {
   autoWatchdog: true,
   reviewMode: "hybrid",
   planApproval: "first-only",
+  primarySkills: [],
 }
 
 interface ABConfig {
@@ -140,6 +145,12 @@ interface ABConfig {
   autoWatchdog: boolean
   reviewMode: ReviewMode
   planApproval: PlanApprovalMode
+  /**
+   * Skill IDs Architect / Investigator may still see & load. Every other skill is hidden from all A/B
+   * agents (subagents always see none): the host lists EVERY installed skill in each session's system
+   * prompt (~30k chars with 70+ skills), which is pure context bloat for planning / coding / review.
+   */
+  primarySkills: string[]
 }
 
 interface ABSessionState {
@@ -410,6 +421,16 @@ function normalizeConfig(raw: unknown): ABConfig {
   const language: ABLanguage = obj.language === "en" ? "en" : "zh"
   const reviewMode = parseReviewMode(obj.reviewMode) ?? preset.reviewMode
   const planApproval = parsePlanApproval(obj.planApproval) ?? DEFAULT_CONFIG.planApproval
+  const primarySkills = Array.isArray(obj.primarySkills)
+    ? Array.from(
+        new Set(
+          obj.primarySkills
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim())
+            .filter(Boolean),
+        ),
+      )
+    : [...DEFAULT_CONFIG.primarySkills]
   return {
     language,
     effort,
@@ -424,6 +445,7 @@ function normalizeConfig(raw: unknown): ABConfig {
     autoWatchdog,
     reviewMode,
     planApproval,
+    primarySkills,
   }
 }
 
@@ -545,8 +567,17 @@ function extractPlanPathFromPrompt(promptText: string, workdir: string): string 
   return undefined
 }
 
-function parseAllowedFilesFromPlan(planPath: string): string[] {
-  return parseAllowedFilesFromPlanContent(readPlanFile(planPath))
+function parseAllowedFilesFromPlan(planPath: string, workdir: string): string[] {
+  const statPath = (p: string): PathKind => {
+    try {
+      const abs = path.isAbsolute(expandHome(p)) ? expandHome(p) : path.resolve(workdir, p)
+      const st = fs.statSync(abs)
+      return st.isDirectory() ? "dir" : st.isFile() ? "file" : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return parseAllowedFilesFromPlanContent(readPlanFile(planPath), statPath)
 }
 
 function parseVerifyCommandsFromPlan(planPath: string): string[] {
@@ -669,7 +700,7 @@ function formatToolAction(toolName: string, input: any, workdir: string): string
  * per-session `ab-mode-state` instruction entry. Changing config therefore never rewrites agent
  * instructions/descriptions (which would invalidate the cached prompt prefix of every session).
  */
-const LIVE_STATE_HEADER = `**Live effective settings** (\`effort\`, Model A / Model B / Model C, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`roundsUsed\` / \`maxRounds\`) are provided in the \`ab-mode-state\` instruction entry. It is the single source of truth for this session — ALWAYS follow it over any default you may assume.`
+const LIVE_STATE_HEADER = `**Live effective settings** (\`effort\`, Model A / Model B / Model C, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`maxRounds\`) are provided in the \`ab-mode-state\` instruction entry — ALWAYS follow it over any default you may assume. The live round counter and coder \`sessionID\` are NOT in that entry: read them from the latest \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\` note on your subagent tool result.`
 
 function buildEffortGuidance(): string {
   return `### Verification Intensity (\`ab-mode-state.effort\`: \`low\` | \`medium\` | \`high\`)
@@ -784,13 +815,13 @@ ${buildEffortGuidance()}
 Follow this 4-phase workflow:
 
 ### Phase 1 — Brainstorm, Clarify Key Decisions & Produce an Anti-Drift Execution Plan
-1. **Explore First (Fast & Parallel)**: Batch independent \`read\`/\`grep\`/\`glob\` calls in parallel (or launch \`explore\`) to understand existing architecture, exact symbol names, types, conventions, and test setup BEFORE proposing anything.
+1. **Explore First (Fast, Parallel & Context-Lean)**: Every token you read stays in YOUR (expensive, slow) context for the rest of the session. For a broad sweep (more than ~5 files, unknown code locations, or large logs) launch 1–3 parallel \`explore\` subagents with precise questions and work from their summaries; read files yourself only for the few exact spots you must reason about. Batch independent \`read\`/\`grep\`/\`glob\` calls in the same turn. Avoid dumping long command output into your context (pipe through \`head\`/\`tail\`/\`grep\`).
 2. **Brainstorm & Actively Ask Questions on Critical Decisions (ENCOURAGED)**:
    - Do NOT silently guess on ambiguous requirements, architectural forks, schema/API contract choices, backward-compatibility trade-offs, performance vs simplicity trade-offs, or risky/irreversible changes.
    - Actively raise crisp, focused questions (using the \`question\` tool or concise structured questions) to brainstorm with the user and lock down key decisions BEFORE finalizing the plan.
    - Always ground each question in what you found in the codebase and lead with your recommended option + brief rationale (avoid hollow A/B/C menus without analysis).
    - Skip asking trivial implementation details you can cleanly decide from existing repo conventions.
-3. **Write a Sized-to-Fit, Self-Contained Execution Plan** to \`${PLAN_DIR}/<project>-<slug>.md\` (or \`.opencode/plans/<slug>.md\` if the user prefers in-repo).
+3. **Write a Sized-to-Fit, Self-Contained Execution Plan** to \`${PLAN_DIR}/<project>-<slug>.md\` (or \`.opencode/plans/<slug>.md\` if the user prefers in-repo). Keep it tight (compact plan ≈ 60–120 lines, full plan ≈ 150–250 lines): exact paths, contracts and steps — no essays. **When revising the plan (review findings, user feedback, Allowed Files changes) use \`edit\` on the affected sections — NEVER re-\`write\` the whole file** (a full rewrite costs minutes of output tokens).
    - **Compact 4-Section Plan** (use for \`effort === "low"\` OR small \`medium\` tasks < 100 effective lines):
      - **1. Goals, Key Decisions & Non-Goals** (incl. estimated effective lines & Do NOT Touch)
      - **2. Allowed Files & Core Implementation Steps** (exact file paths in backticks + concrete logic/contracts + tests)
@@ -832,7 +863,7 @@ ${buildReviewModeGuidance()}
      - Briefly tell the user what blocking issues were found and that Round N+1 has been dispatched, then wait for the result.
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
-If \`roundsUsed >= maxRounds\` during an unattended autonomous loop:
+If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap (or the last dispatch note shows \`Remaining optional rounds: 0\` and more fixes are needed) during an unattended autonomous loop:
 - Pause automatic dispatch and summarize what is already solid, plus the remaining unresolved blocking issues with exact file references.
 - Do NOT push the user to leave A/B mode! Tell the user they can simply reply **"继续"** (or **"再加 N 轮"**) right here in chat to automatically expand the round budget and keep working in A/B mode, or adjust rounds via \`/ab-config\`.
 
@@ -871,12 +902,13 @@ Follow this 4-phase forensic workflow:
 ### Phase 1 — Read-Only Forensics, Root-Cause Proof & Surgical Fix Plan
 1. **Collect Hard Evidence (Read-Only)**:
    - Inspect stack traces, error logs, crash symbols, surrounding code, callers/callees, concurrency/lifecycle/ownership invariants, and \`git log\` / \`git blame\` on recent changes along the suspect path.
+   - Keep your context lean: delegate broad searches (many files / unknown locations / large logs) to parallel \`explore\` subagents and read their summaries; filter long command output with \`head\`/\`tail\`/\`grep\`.
    - Run read-only diagnostic/test commands to check current behavior (redirect scratch output only into \`/tmp\`).
 2. **Optional Pre-Fix Reproduction Probe (Two-Stage Diagnosis)**:
    - If static code reading CANNOT confirm the root cause (e.g. race condition, subtle state corruption) and the bug is locally reproducible, you MAY first dispatch \`${CODER_AGENT_ID}\` (Model B) for a **reproduction-only probe** — writing ONLY a minimal failing regression test or isolated diagnostic script (NO production code fix yet!) to capture real failure evidence — before finalizing the fix plan. (This consumes one round.)
 3. **Clarify Risky Trade-Offs (Only When Needed)**:
    - If multiple valid fix strategies exist (e.g. backward-compat migration vs strict fail-fast, performance vs locking), raise a crisp grounded question with your recommendation before finalizing the plan.
-4. **Write a Surgical Diagnosis & Fix Plan** to \`${PLAN_DIR}/<project>-fix-<slug>.md\` (or \`.opencode/plans/fix-<slug>.md\`):
+4. **Write a Surgical Diagnosis & Fix Plan** to \`${PLAN_DIR}/<project>-fix-<slug>.md\` (or \`.opencode/plans/fix-<slug>.md\`). Keep it tight; revise it later with \`edit\` on the affected sections — never re-\`write\` the whole file:
    - **1. Symptom, Root Cause Analysis, Confidence & Scope Boundaries**:
      - Exact symptom / stack trace / reproduction trigger;
      - **Root-Cause Confidence**: \`Confirmed\` | \`High\` | \`Hypothesis\` (and what remains unverified, if any);
@@ -922,7 +954,7 @@ ${buildReviewModeGuidance()}
      - Produce numbered \`[R2-1]\`, \`[R2-2]\` items with exact \`file:line\`, concrete re-verification failure/defect, and exact required fix; re-invoke \`${CODER_AGENT_ID}\` (reusing its \`sessionID\`) and wait for re-verification.
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
-If \`roundsUsed >= maxRounds\`: pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user they can reply **"继续"** (or **"再加 N 轮"**) right here in chat to expand rounds without leaving A/B mode.
+If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap: pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user they can reply **"继续"** (or **"再加 N 轮"**) right here in chat to expand rounds without leaving A/B mode.
 
 ${buildAuditSection()}
 
@@ -1024,8 +1056,9 @@ function buildCoderInstructions(): string {
 
 ### How to Work Fast & Cleanly (CRITICAL FOR SPEED)
 - **Batch tool calls in parallel — NEVER 1-by-1**: Whenever you need to inspect multiple files or symbols, emit **3–6 \`read\` / \`grep\` / \`glob\` calls in the SAME assistant turn** instead of sequential single-tool turns. NEVER use \`shell\` (\`cd ... && sed -n\`, \`cat\`, \`head\`, \`tail\`, \`grep\`) to read or search files — dedicated \`read\`/\`grep\`/\`glob\` tools are faster and batchable.
-- **Clean, batched edits**: Before calling \`edit\` on lines you have not read recently, \`read\` the exact target slice first to avoid \`oldString\` mismatch retries; combine adjacent edits in the same file into larger \`edit\` calls (or \`write\` for new files).
+- **Few, large edits (every extra turn costs ~10s)**: Plan all changes to a file first, then apply them in as few \`edit\` calls as possible — combine nearby hunks into one larger \`edit\`, issue edits to DIFFERENT files in parallel in the same turn, and use \`write\` for new files or near-total rewrites. Before editing lines you have not read recently, \`read\` the exact slice first to avoid \`oldString\` mismatch retries.
 - **Targeted tests during coding, full suite ONCE at the end**: While actively implementing, run ONLY fast targeted tests for the specific file/module you just touched. Run the full Section 7 verification suite ONCE after your final edit (and only re-run if you fix a failure) — do NOT run the whole repo test suite after every small edit.
+- **Honest exit codes**: when piping verification output (e.g. \`| tail -n 40\`), prefix \`set -o pipefail;\` so the real exit code survives — otherwise the plugin cannot count the run as verified.
 - **Respect module boundaries**: Stick to your assigned scope/files (especially when other coders may be running in parallel on separate modules — never touch another module's files). Never leave unfinished placeholders (\`// ... rest\`, \`TODO: implement\`, \`NotImplementedError\`).
 - **On follow-up rounds**: Resolve every numbered review item (\`[R2-1]\`, \`[R2-2]\`, ...) cleanly without breaking prior work.
 
@@ -1323,7 +1356,7 @@ export default Plugin.define({
     // change what `ctx.agent.transform` produces. Reload ONLY when they change, so ordinary config edits
     // (rounds, review modes, ...) never rebuild agent prompts or invalidate any session's prompt cache.
     const agentDefinitionKey = (c: ABConfig) =>
-      JSON.stringify([c.effort, c.modelA, c.modelB, c.planReviewModel, c.language])
+      JSON.stringify([c.effort, c.modelA, c.modelB, c.planReviewModel, c.language, c.primarySkills])
     let appliedAgentDefinitionKey = agentDefinitionKey(config)
     const reloadAgentsIfNeeded = async (): Promise<void> => {
       const key = agentDefinitionKey(config)
@@ -1361,6 +1394,34 @@ export default Plugin.define({
     }
 
     const localDir = path.resolve(ctx.location.directory)
+
+    // Reasoning variants are only appended to models that DECLARE them in opencode.json
+    // (`providers.<id>.models.<id>.variants`). Blindly sending `#medium` to a model without variants
+    // (e.g. an openai-compatible proxy model) is at best ignored and at worst rejected by the host.
+    let configCache: { at: number; configs: unknown[] } | null = null
+    const readOpencodeConfigs = (): unknown[] => {
+      if (!configCache || Date.now() - configCache.at > 60_000) {
+        const configs: unknown[] = []
+        for (const p of [
+          OPENCODE_CONFIG_FILE,
+          path.join(localDir, "opencode.json"),
+          path.join(localDir, ".opencode", "opencode.json"),
+        ]) {
+          try {
+            if (fs.existsSync(p)) configs.push(JSON.parse(fs.readFileSync(p, "utf8")))
+          } catch {
+            // Ignore malformed configs.
+          }
+        }
+        configCache = { at: Date.now(), configs }
+      }
+      return configCache.configs
+    }
+    const supportsVariant = (modelSpec: string, variant: string): boolean =>
+      collectDeclaredVariants(readOpencodeConfigs()).get(modelSpec)?.has(variant) ?? false
+    const withVariant = (modelSpec: string, variant: string | undefined) =>
+      applyDefaultVariant(modelSpec, variant, supportsVariant)
+
     const coderAudits = new Map<string, CoderAudit>()
     const latestCoderByParent = new Map<string, string>()
     const reviewerTrackers = new Map<
@@ -1383,8 +1444,11 @@ export default Plugin.define({
         rootSessionID?: string
         directory?: string
         model?: string
+        fetchedAt?: number
       }
     >()
+    /** Root sessions can switch agent (Tab / role switch), so their cached meta expires; children never do. */
+    const ROOT_META_TTL_MS = 15_000
 
     const getEffectiveConfig = (state: ABSessionState) => {
       const effort: ABEffort = state.effortOverride ?? config.effort
@@ -1410,15 +1474,16 @@ export default Plugin.define({
       const autoWatchdog = state.autoWatchdogOverride ?? config.autoWatchdog
       const hasModelC = Boolean(planReviewModel && parseModelRef(planReviewModel))
       const planReviewArchModel = hasModelC ? planReviewModel : modelA
-      const modelAEff = applyDefaultVariant(modelA, preset.modelAVariant)
-      const modelBEff = applyDefaultVariant(modelB, preset.modelBVariant)
-      const planReviewArchModelEff = applyDefaultVariant(planReviewArchModel, preset.reviewVariant)
-      const planReviewImplModelEff = applyDefaultVariant(modelB, preset.reviewVariant)
-      const coderReviewModelEff = applyDefaultVariant(modelB, preset.reviewVariant)
-      const architectReviewModelEff = applyDefaultVariant(modelA, preset.reviewVariant)
+      const modelAEff = withVariant(modelA, preset.modelAVariant)
+      const modelBEff = withVariant(modelB, preset.modelBVariant)
+      const planReviewArchModelEff = withVariant(planReviewArchModel, preset.reviewVariant)
+      const planReviewImplModelEff = withVariant(modelB, preset.reviewVariant)
+      const coderReviewModelEff = withVariant(modelB, preset.reviewVariant)
+      const architectReviewModelEff = withVariant(modelA, preset.reviewVariant)
       return {
         effort,
         reviewStepBudget: preset.reviewStepBudget,
+        reviewTimeBudgetMs: preset.reviewTimeBudgetMs,
         modelA,
         modelB,
         modelAEff,
@@ -1760,7 +1825,9 @@ export default Plugin.define({
       model?: string
     }> => {
       const cached = sessionMetaCache.get(sessionID)
-      if (cached?.agent && cached.rootSessionID) {
+      const fresh =
+        Boolean(cached?.parentID) || Date.now() - (cached?.fetchedAt ?? 0) < ROOT_META_TTL_MS
+      if (cached?.agent && cached.rootSessionID && fresh) {
         return {
           agent: cached.agent,
           parentID: cached.parentID,
@@ -1811,7 +1878,7 @@ export default Plugin.define({
       }
 
       const result = { agent, parentID, rootSessionID, directory, model }
-      if (agent) sessionMetaCache.set(sessionID, result)
+      if (agent) sessionMetaCache.set(sessionID, { ...result, fetchedAt: Date.now() })
       return result
     }
 
@@ -2088,12 +2155,12 @@ export default Plugin.define({
       let verifyStatus: string
       if (!verifiedAfterLastEdit) {
         verifyStatus = hasEdits
-          ? "NOT RUN — WARNING: no build/test/lint command ran after the last edit; verify independently!"
+          ? "NOT RUN — WARNING: no recognized build/test/lint command ran after the last edit; verify independently!"
           : "NOT RUN (no edits yet)"
       } else if (audit.lastVerifyStatus === "failed") {
         verifyStatus = `FAILED (exit=${audit.lastVerifyExitCode ?? "?"}) — WARNING: the last verification command FAILED! (${recentCmds})`
       } else if (audit.lastVerifyStatus === "unknown") {
-        verifyStatus = `UNKNOWN — exit code was not reported; treat as unverified and re-run yourself. (${recentCmds})`
+        verifyStatus = `UNKNOWN — exit code was not reported or was masked by a pipe (e.g. \`| tail\`); treat as unverified and re-run yourself. (${recentCmds})`
       } else {
         verifyStatus = `PASSED (${recentCmds})`
       }
@@ -2162,36 +2229,29 @@ export default Plugin.define({
       sessionID: string,
       state: ABSessionState,
     ): Promise<void> => {
-      const remaining = Math.max(0, state.maxRounds - state.roundsUsed)
       const eff = getEffectiveConfig(state)
       try {
         await ctx.session.instructions.entry.put({
           sessionID,
           key: INSTRUCTION_ENTRY_KEY,
+          // Settings only. Per-round counters (roundsUsed, coder sessionID, plan path) change on every
+          // dispatch and are delivered in the dispatch tool-result note instead, so this entry never
+          // goes stale and is only re-sent when the user actually changes a setting.
           value: {
             mode: "ab-mode",
             effort: eff.effort,
-            reviewStepBudget: eff.reviewStepBudget,
             modelA: eff.modelAEff,
             modelB: eff.modelBEff,
             planReviewMode: eff.planReviewMode,
-            planReviewModel: eff.planReviewModel || null,
             planReviewers: eff.planReviewers,
             planReviewArchModel: eff.planReviewArchModelEff,
             planReviewImplModel: eff.planReviewImplModelEff,
-            roundsUsed: state.roundsUsed,
             maxRounds: state.maxRounds,
-            remainingRounds: remaining,
-            hardMaxRounds: HARD_MAX_ROUNDS,
-            coderSessionID: state.coderSessionID ?? null,
-            planPath: state.planPath ?? null,
-            allowedFilesCount: state.allowedFiles?.length ?? 0,
             strictScope: eff.strictScope,
             freshCoderReview: eff.freshCoderReview,
             autoWatchdog: eff.autoWatchdog,
             reviewMode: eff.reviewMode,
             planApproval: eff.planApproval,
-            roundsAreUpperBoundOnly: true,
           },
         })
       } catch {
@@ -2259,17 +2319,36 @@ export default Plugin.define({
     // 1. Register 7 agents: architect, investigator, plan-review-arch, plan-review-impl, architect-review, coder, coder-review
     await ctx.agent.transform((editor) => {
       const preset = EFFORT_PRESETS[config.effort]
-      const modelARef = parseModelRef(applyDefaultVariant(config.modelA, preset.modelAVariant))
-      const modelBRef = parseModelRef(applyDefaultVariant(config.modelB, preset.modelBVariant))
-      const reviewARef = parseModelRef(applyDefaultVariant(config.modelA, preset.reviewVariant))
-      const reviewBRef = parseModelRef(applyDefaultVariant(config.modelB, preset.reviewVariant))
+      const modelARef = parseModelRef(withVariant(config.modelA, preset.modelAVariant))
+      const modelBRef = parseModelRef(withVariant(config.modelB, preset.modelBVariant))
+      const reviewARef = parseModelRef(withVariant(config.modelA, preset.reviewVariant))
+      const reviewBRef = parseModelRef(withVariant(config.modelB, preset.reviewVariant))
       const planReviewArchSpec =
         config.planReviewModel && parseModelRef(config.planReviewModel)
           ? config.planReviewModel
           : config.modelA
       const planReviewArchRef = parseModelRef(
-        applyDefaultVariant(planReviewArchSpec, preset.reviewVariant),
+        withVariant(planReviewArchSpec, preset.reviewVariant),
       )
+
+      // Context diet (rules are last-match-wins, so these go LAST in each list):
+      //  - `skill: *` deny removes the 70+ skill catalogue from the agent's system prompt;
+      //  - subagents never need Slack / Linear / Datadog / ... tools to plan-review, code or review, so
+      //    every MCP tool is denied by `<server>_*`. `execute` itself stays allowed: denying it makes the
+      //    host expose all MCP tools as separate direct tools (measured: coder input 15k -> 77k tokens).
+      const skillDiet = [
+        { action: "skill", resource: "*", effect: "deny" as const },
+      ]
+      const primarySkillDiet = [
+        ...skillDiet,
+        ...config.primarySkills.map((id) => ({ action: "skill", resource: id, effect: "allow" as const })),
+      ]
+      const subagentDiet = [
+        ...skillDiet,
+        ...mcpToolDenyRules(collectMcpServerNames(readOpencodeConfigs())),
+        // A/B control tools belong to the primary agent only (a coder must not retune the session).
+        { action: "ab_*", resource: "*", effect: "deny" as const },
+      ]
 
       const primaryPermissions = [
         { action: "*", resource: "*", effect: "allow" as const },
@@ -2290,6 +2369,7 @@ export default Plugin.define({
         { action: "subagent", resource: CODER_AGENT_ID, effect: "allow" as const },
         { action: "subagent", resource: CODER_REVIEW_AGENT_ID, effect: "allow" as const },
         { action: "subagent", resource: ARCHITECT_REVIEW_AGENT_ID, effect: "allow" as const },
+        ...primarySkillDiet,
       ]
 
       editor.update(ARCHITECT_AGENT_ID, (agent) => {
@@ -2330,6 +2410,7 @@ export default Plugin.define({
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
           { action: "subagent", resource: "*", effect: "deny" },
+          ...subagentDiet,
         ]
       })
 
@@ -2349,6 +2430,7 @@ export default Plugin.define({
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
           { action: "subagent", resource: "*", effect: "deny" },
+          ...subagentDiet,
         ]
       })
 
@@ -2368,6 +2450,7 @@ export default Plugin.define({
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
           { action: "subagent", resource: "*", effect: "deny" },
+          ...subagentDiet,
         ]
       })
 
@@ -2389,6 +2472,7 @@ export default Plugin.define({
           { action: "subagent", resource: "explore", effect: "allow" },
           // Always allow at static agent level; per-session `freshCoderReview` is enforced live in permission.evaluate
           { action: "subagent", resource: CODER_REVIEW_AGENT_ID, effect: "allow" },
+          ...subagentDiet,
         ]
       })
 
@@ -2408,6 +2492,7 @@ export default Plugin.define({
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
           { action: "subagent", resource: "*", effect: "deny" },
+          ...subagentDiet,
         ]
       })
     })
@@ -2613,7 +2698,7 @@ export default Plugin.define({
               type: "string",
               enum: ["auto", "always", "off"],
               description:
-                "Session-only blind plan review mode: 'auto' (skip if <100 effective code lines), 'always', or 'off'.",
+                "Session-only blind plan review mode: 'auto' (skip routine tasks < 150 effective code lines without cross-module/contract risk), 'always', or 'off'.",
             },
             modelA: {
               type: "string",
@@ -3097,6 +3182,19 @@ export default Plugin.define({
             return
           }
 
+          // Plan reviewers review a PLAN (no code written yet): build/test runs are pure latency.
+          if (event.agent === PLAN_REVIEW_ARCH_AGENT_ID || event.agent === PLAN_REVIEW_IMPL_AGENT_ID) {
+            const verifyCmd = event.resources.find((cmd) => isVerifyCommand(cmd))
+            if (verifyCmd) {
+              event.effect = "deny"
+              event.message =
+                config.language === "en"
+                  ? `[ab-mode SPEED GUARD] Plan reviewers must not run builds/tests (${verifyCmd}). Check the plan statically against the code and emit your Verdict.`
+                  : `[ab-mode SPEED GUARD] 方案盲审禁止运行构建/测试（${verifyCmd}）。请静态核对方案与代码后直接输出 Verdict。`
+              return
+            }
+          }
+
           // Duplicate Full-Test Speed Guard: prevent blind reviewers from burning minutes re-running
           // full test/build suites that Coder's Objective Audit already verified as PASSED after the last edit.
           if (
@@ -3243,7 +3341,7 @@ export default Plugin.define({
         const activePlan = detectedPlan ?? state.planPath
         if (activePlan) {
           state.planPath = activePlan
-          const parsedAllowed = parseAllowedFilesFromPlan(activePlan)
+          const parsedAllowed = parseAllowedFilesFromPlan(activePlan, ctx.location.directory)
           if (parsedAllowed.length > 0) state.allowedFiles = parsedAllowed
           const parsedVerify = parseVerifyCommandsFromPlan(activePlan)
           if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
@@ -3460,13 +3558,18 @@ export default Plugin.define({
           const turnCount = tracker.turns.size || tracker.fallbackTurns
           const rootEffForBudget = getEffectiveConfig(await getSessionState(hookMeta.rootSessionID))
           const budget = rootEffForBudget.reviewStepBudget
-          if (turnCount >= budget && turnCount > tracker.lastNudgedTurn) {
+          const elapsedMs = Date.now() - tracker.startedAt
+          const overTime = elapsedMs >= rootEffForBudget.reviewTimeBudgetMs
+          if ((turnCount >= budget || overTime) && turnCount > tracker.lastNudgedTurn) {
             tracker.lastNudgedTurn = turnCount
+            const why = overTime
+              ? `${formatDurationMs(elapsedMs)} / ${formatDurationMs(rootEffForBudget.reviewTimeBudgetMs)}`
+              : `${turnCount}/${budget} turns`
             appendResultNote(
               event.result,
               config.language === "en"
-                ? `[ab-mode STEP BUDGET] Reached review turn budget (${turnCount}/${budget}, effort=${rootEffForBudget.effort}). Stop exploring additional files or running commands and output your final structured Verdict immediately.`
-                : `[ab-mode STEP BUDGET] 已达到盲审轮次预算（${turnCount}/${budget}，effort=${rootEffForBudget.effort}）。请立即停止继续探索文件或运行命令，基于当前已掌握证据直接输出最终结构化 Verdict！`,
+                ? `[ab-mode STEP BUDGET] Reached review budget (${why}, effort=${rootEffForBudget.effort}). Stop exploring additional files or running commands and output your final structured Verdict immediately.`
+                : `[ab-mode STEP BUDGET] 已达到盲审预算（${why}，effort=${rootEffForBudget.effort}）。请立即停止继续探索文件或运行命令，基于当前已掌握证据直接输出最终结构化 Verdict！`,
             )
           }
         }
@@ -3538,7 +3641,14 @@ export default Plugin.define({
           // (`mkdir`, `npm install`, ad-hoc scripts no longer satisfy "verified after last edit").
           if (isVerifyCommand(cmd, audit.planVerifyCommands)) {
             const exitCode = extractShellExitCode(event.result)
-            const status = classifyExitCode(exitCode, toolFailed)
+            // Exit codes hidden by a pipe (`pytest | tail -3`) or `|| true` no longer count as a pass;
+            // failure signatures in the output always win.
+            const status = classifyVerifyRun({
+              command: cmd,
+              exitCode,
+              toolFailed,
+              output: collectResultText(event.result),
+            })
             audit.lastVerifySeq = audit.seq
             audit.lastVerifyStatus = status
             audit.lastVerifyExitCode = exitCode
@@ -3551,9 +3661,15 @@ export default Plugin.define({
             if (status === "failed") {
               appendResultNote(
                 event.result,
-                `[ab-mode STAGE A] 上述验证命令失败（exit=${exitCode ?? "?"}）。请先修复根因并重跑直到 exit=0，再进入自我反思与独立 review。`,
+                `[ab-mode STAGE A] 上述验证命令失败（exit=${exitCode ?? "?"}，或输出中检测到失败标记）。请先修复根因并重跑直到真正通过，再进入自我反思与独立 review。`,
               )
               return
+            }
+            if (status === "unknown" && exitCode === 0) {
+              appendResultNote(
+                event.result,
+                "[ab-mode STAGE A] 该验证命令的退出码被管道掩盖（如 `| tail`），插件无法确认是否通过。请用 `set -o pipefail; <cmd> | tail -n 40` 重跑一次。",
+              )
             }
           }
 

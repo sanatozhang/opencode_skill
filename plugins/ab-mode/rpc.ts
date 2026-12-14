@@ -41,6 +41,8 @@ export interface ABConfigPayload {
   autoWatchdog: boolean
   reviewMode: "hybrid" | "stateful" | "fresh"
   planApproval: "auto" | "first-only" | "confirm"
+  /** Skill IDs Architect / Investigator may load (all others hidden). Optional for older clients. */
+  primarySkills?: string[]
 }
 
 export interface ABGetConfigOutput {
@@ -128,6 +130,7 @@ const ConfigSchema = {
     autoWatchdog: { type: "boolean" },
     reviewMode: { type: "string", enum: ["hybrid", "stateful", "fresh"] },
     planApproval: { type: "string", enum: ["auto", "first-only", "confirm"] },
+    primarySkills: { type: "array", items: { type: "string" } },
   },
   required: [
     "language",

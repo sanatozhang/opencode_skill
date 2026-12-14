@@ -78,3 +78,87 @@ export function decideAnchorUpdate(
     outOfScope: parsed.outOfScope,
   }
 }
+
+// ---------------------------------------------------------------------------
+// Verification command recognition (kept in sync with ab-mode/lib.ts; duplicated on purpose so this
+// plugin keeps working when installed without ab-mode).
+// ---------------------------------------------------------------------------
+
+const VERIFY_CMD_RE =
+  /^(?:pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|playwright\s+test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|tests|build|lint|typecheck|type-check|check|verify|ci)\b|node\s+--test|deno\s+(?:test|check|lint)|tsc|eslint|biome\s+(?:check|lint)|ruff|mypy|pyright|flake8|pylint|lint-imports|cargo\s+(?:test|check|clippy|build|nextest)|go\s+(?:test|build|vet)|golangci-lint|swift\s+(?:test|build)|xcodebuild|(?:\.\/)?gradlew?\b[^;&|]*\b(?:test|check|build|assemble|lint)\w*|mvn\b[^;&|]*\b(?:test|verify|package|compile)|make\s+(?:test|check|lint|build|ci)\b|dotnet\s+(?:test|build)|flutter\s+(?:test|analyze)|dart\s+(?:test|analyze)|rspec|phpunit|curl\b[^;&|]*\bhealth)(?:\s|$)/i
+
+function stripQuotes(cmd: string): string {
+  return cmd.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""')
+}
+
+/** Strip env assignments / wrappers (`timeout 1500`, `npx`, `python -m`, ...) and path prefixes. */
+export function normalizeVerifySegment(segment: string): string {
+  let s = segment.trim()
+  for (let i = 0; i < 5; i++) {
+    const next = s
+      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
+      .replace(/^(?:sudo|time|env|nohup|command|exec)(?:\s+-\S+)*\s+/, "")
+      .replace(/^g?timeout(?:\s+-\S+)*(?:\s+-[sk]\s+\S+)*\s+\d+(?:\.\d+)?[smhd]?\s+/, "")
+      .replace(/^(?:stdbuf|xvfb-run|caffeinate)(?:\s+-\S+)*\s+/, "")
+      .replace(/^(?:\S*\/)?(?:npx|bunx|pnpx|uvx)(?:\s+-\S+)*\s+/, "")
+      .replace(/^(?:uv|poetry|pipenv)\s+run\s+/, "")
+      .replace(/^(?:\S*\/)?python[0-9.]*\s+-m\s+/, "")
+    if (next === s) break
+    s = next
+  }
+  const m = s.match(/^(\S+)([\s\S]*)$/)
+  if (m && m[1]!.includes("/") && !/^\.\/gradlew$/.test(m[1]!)) {
+    return `${m[1]!.slice(m[1]!.lastIndexOf("/") + 1)}${m[2]}`
+  }
+  return s
+}
+
+export function isVerifyShellCommand(cmd: string): boolean {
+  return stripQuotes(cmd)
+    .split(/\|\||&&|[;|&\n]/)
+    .some((seg) => {
+      const s = normalizeVerifySegment(seg)
+      return s.length > 0 && VERIFY_CMD_RE.test(s)
+    })
+}
+
+function verifyExitMaskedByPipe(cmd: string): boolean {
+  if (/\bpipefail\b|PIPESTATUS/.test(cmd)) return false
+  for (const pipeline of stripQuotes(cmd).split(/&&|\|\||[;\n]/)) {
+    const stages = pipeline.split(/(?<!\|)\|(?!\|)/).map((s) => s.trim()).filter(Boolean)
+    if (stages.length < 2) continue
+    if (stages.slice(0, -1).some((st) => VERIFY_CMD_RE.test(normalizeVerifySegment(st)))) return true
+  }
+  return false
+}
+
+const FAIL_RES = [
+  /\b[1-9]\d*\s+(?:failed|failing|failures?|errors?)\b/i,
+  /^FAILED\s+\S/m,
+  /^FAIL\b/m,
+  /^--- FAIL:/m,
+  /\berror TS\d{3,5}\b/,
+  /\bBUILD FAILED\b/,
+  /^npm ERR!/m,
+  /^error(?:\[E\d+\])?:/m,
+  /\bTraceback \(most recent call last\):/,
+]
+const PASS_RES = [/\b\d+\s+passed\b/i, /^ok\s+\S+/m, /\btest result: ok\b/, /\bBUILD SUCCESSFUL\b/, /\bAll (?:\d+ )?tests? passed\b/i]
+
+/** `true` = passed, `false` = failed, `undefined` = cannot tell (masked exit code, no signature). */
+export function classifyVerifyRun(cmd: string, exitCode: number | undefined, completed: boolean, output: string): boolean | undefined {
+  if (!completed || (exitCode !== undefined && exitCode !== 0)) return false
+  const tail = (output ?? "").slice(-6000)
+  if (FAIL_RES.some((re) => re.test(tail))) return false
+  if (verifyExitMaskedByPipe(cmd)) return PASS_RES.some((re) => re.test(tail)) ? true : undefined
+  return exitCode === 0 ? true : undefined
+}
+
+/** Strip markdown emphasis / leading list labels so plan bullets become clean one-line anchor rules. */
+export function cleanAnchorText(text: string): string {
+  return text
+    .replace(/\*\*|__/g, "")
+    .replace(/^(?:execution\s+plan|implementation\s+plan|fix\s+plan|plan|执行计划|实施计划|修复方案|方案)\s*[:：\-—]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}

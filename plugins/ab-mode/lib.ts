@@ -12,6 +12,8 @@ import path from "node:path"
 export const HARD_MIN_ROUNDS = 1
 export const HARD_MAX_ROUNDS = 20
 
+export type VerifyOutcome = "passed" | "failed" | "unknown"
+
 // ---------------------------------------------------------------------------
 // Shell command segmentation
 // ---------------------------------------------------------------------------
@@ -273,12 +275,109 @@ export function parseRoundDirective(text: string): RoundDirective | null {
 const VERIFY_TOOL_AT_START_RE =
   /^(?:(?:npx|bunx|pnpx|uvx|uv\s+run|poetry\s+run|pipenv\s+run|bundle\s+exec|python[0-9.]*\s+-m|pnpm\s+exec|yarn\s+dlx)\s+(?:-\S+\s+)*)?(?:pytest|py\.test|unittest|nox|tox|jest|vitest|mocha|ava|playwright\s+test|cypress\s+run|karma|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|tests|build|lint|typecheck|type-check|check|verify|ci)\b|node\s+--test|deno\s+(?:test|check|lint)|bun\s+test|tsc|eslint|biome\s+(?:check|lint)|prettier\s+(?:--check|-c)|ruff|mypy|pyright|flake8|pylint|black\s+--check|lint-imports|cargo\s+(?:test|check|clippy|build|nextest)|go\s+(?:test|build|vet)|golangci-lint|swift\s+(?:test|build)|xcodebuild|(?:\.\/)?gradlew?\b[^;&|]*\b(?:test|check|build|assemble|lint)\w*|mvn\b[^;&|]*\b(?:test|verify|package|compile)|make\s+(?:test|check|lint|build|ci)\b|ctest|bazel\s+(?:test|build)|dotnet\s+(?:test|build)|flutter\s+(?:test|analyze)|dart\s+(?:test|analyze)|phpunit|rspec|rake\s+test|mix\s+test|curl\b[^;&|]*\bhealth)(?:\s|$)/i
 
+/** `timeout 1500`, `gtimeout -k 5 60`, `stdbuf -oL`, `xvfb-run -a`, ... (wrappers that take their own args). */
+const VERIFY_ARG_WRAPPER_RE =
+  /^(?:(?:g?timeout(?:\s+-\S+)*(?:\s+-[sk]\s+\S+)*\s+\d+(?:\.\d+)?[smhd]?|stdbuf(?:\s+-\S+)+|xvfb-run(?:\s+-\S+)*|nice(?:\s+-n\s*-?\d+|\s+-\d+)?|caffeinate(?:\s+-\S+)*)\s+)+/
+
+/**
+ * Normalize one simple command for verify-tool matching: strip env assignments and wrappers
+ * (`timeout 1500`, `sudo`, `time`, ...) and reduce a path-qualified executable to its basename
+ * (`.venv/bin/python` -> `python`, `./node_modules/.bin/jest` -> `jest`, `/usr/bin/go` -> `go`).
+ * `./gradlew` keeps its prefix (the regex accepts it explicitly).
+ */
+export function normalizeVerifySegment(segment: string): string {
+  let s = segment.trim()
+  for (let i = 0; i < 4; i++) {
+    const next = s
+      .replace(ENV_ASSIGN_RE, "")
+      .replace(COMMAND_WRAPPER_RE, "")
+      .replace(VERIFY_ARG_WRAPPER_RE, "")
+    if (next === s) break
+    s = next
+  }
+  const m = s.match(/^(\S+)([\s\S]*)$/)
+  if (!m) return s
+  const exe = m[1]!
+  if (exe.includes("/") && !/^\.\/gradlew$/.test(exe)) {
+    return `${path.posix.basename(exe)}${m[2]}`
+  }
+  return s
+}
+
 /** Exported for other consumers: true when any simple command in `cmd` starts with a verify tool. */
 export function looksLikeVerifyTool(cmd: string): boolean {
-  return splitSegments(stripQuotes(cmd)).some((seg) => {
-    const s = seg.replace(ENV_ASSIGN_RE, "").replace(COMMAND_WRAPPER_RE, "")
-    return VERIFY_TOOL_AT_START_RE.test(s)
-  })
+  return splitSegments(stripQuotes(cmd)).some((seg) => VERIFY_TOOL_AT_START_RE.test(normalizeVerifySegment(seg)))
+}
+
+/**
+ * True when a verify tool's exit status is hidden by a pipeline (`pytest | tail -3` reports `tail`'s
+ * exit code) and the command does not enable `pipefail` / inspect `PIPESTATUS`.
+ */
+export function verifyExitMaskedByPipe(cmd: string): boolean {
+  if (/\bpipefail\b|PIPESTATUS/.test(cmd)) return false
+  const unquoted = stripQuotes(cmd)
+  // Split on sequencing operators only, so each part is one pipeline.
+  for (const pipeline of unquoted.split(/&&|\|\||[;\n]/)) {
+    const stages = pipeline.split(/(?<!\|)\|(?!\|)/).map((s) => s.trim()).filter(Boolean)
+    if (stages.length < 2) continue
+    // Any verify stage that is not the LAST stage has its exit code masked.
+    if (stages.slice(0, -1).some((st) => VERIFY_TOOL_AT_START_RE.test(normalizeVerifySegment(st)))) return true
+  }
+  return false
+}
+
+const VERIFY_FAIL_OUTPUT_RES: RegExp[] = [
+  /\b[1-9]\d*\s+(?:failed|failing|failures?|errors?)\b/i, // pytest "2 failed", mocha "3 failing", "1 error"
+  /^FAILED\s+\S/m, // pytest short summary
+  /^FAIL\b/m, // jest / go
+  /^--- FAIL:/m, // go test
+  /\berror TS\d{3,5}\b/, // tsc
+  /\bBUILD FAILED\b|\bFAILURE: Build failed\b/, // gradle
+  /^npm ERR!/m,
+  /\bTests?:\s+\d+\s+failed\b/i, // jest summary
+  /^error(?:\[E\d+\])?:/m, // rustc / cargo
+  /\bTraceback \(most recent call last\):/,
+  /\b(?:AssertionError|ModuleNotFoundError|SyntaxError)\b/,
+]
+const VERIFY_PASS_OUTPUT_RES: RegExp[] = [
+  /\b\d+\s+passed\b/i, // pytest / vitest
+  /^ok\s+\S+/m, // go test
+  /\bTests?:\s+\d+\s+passed\b/i, // jest
+  /\btest result: ok\b/, // cargo
+  /\bBUILD SUCCESSFUL\b/,
+  /\bAll (?:\d+ )?tests? passed\b/i,
+  /\b0 errors?\b/i,
+]
+
+/** Scan verify-command output for failure signatures (also catches `|| true` and masked pipes). */
+export function verifyOutputShowsFailure(output: string): boolean {
+  if (!output) return false
+  const tail = output.slice(-6000)
+  return VERIFY_FAIL_OUTPUT_RES.some((re) => re.test(tail))
+}
+
+export function verifyOutputShowsPass(output: string): boolean {
+  if (!output) return false
+  return VERIFY_PASS_OUTPUT_RES.some((re) => re.test(output.slice(-6000)))
+}
+
+/**
+ * Classify a verification command run. Failure signatures in the output always win; an exit code that
+ * is masked by a pipeline only counts as a pass when the output itself shows a pass signature.
+ */
+export function classifyVerifyRun(input: {
+  command: string
+  exitCode: number | undefined
+  toolFailed: boolean
+  output: string
+}): VerifyOutcome {
+  const base = classifyExitCode(input.exitCode, input.toolFailed)
+  if (base === "failed") return "failed"
+  if (verifyOutputShowsFailure(input.output)) return "failed"
+  if (base === "passed" && verifyExitMaskedByPipe(input.command)) {
+    return verifyOutputShowsPass(input.output) ? "passed" : "unknown"
+  }
+  return base
 }
 
 function normalizeCmd(cmd: string): string {
@@ -315,8 +414,6 @@ export function isVerifyCommand(cmd: string, planCommands: string[] = []): boole
   return looksLikeVerifyTool(cmd)
 }
 
-export type VerifyOutcome = "passed" | "failed" | "unknown"
-
 export function classifyExitCode(exitCode: number | undefined, toolFailed: boolean): VerifyOutcome {
   if (toolFailed) return "failed"
   if (exitCode === undefined) return "unknown"
@@ -347,11 +444,28 @@ export function looksLikeShellCommand(text: string): boolean {
 // Plan parsing
 // ---------------------------------------------------------------------------
 
+/** Lower-case source/config file extensions accepted for plan paths that do not exist on disk yet. */
+const KNOWN_FILE_EXTS = new Set(
+  (
+    "ts tsx js jsx mjs cjs mts cts json jsonc json5 yaml yml toml ini cfg conf env md mdx txt rst csv tsv " +
+    "py pyi ipynb go rs java kt kts scala groovy gradle swift m mm h hh hpp hxx c cc cpp cxx cs fs vb " +
+    "rb php pl pm lua r dart ex exs erl hrl clj cljs elm hs ml zig nim sol " +
+    "sh bash zsh fish ps1 bat cmd sql prisma graphql gql proto thrift avsc " +
+    "html htm css scss sass less styl vue svelte astro xml xsd plist xib storyboard strings stringsdict arb " +
+    "lock sum mod properties pbxproj xcconfig entitlements tf tfvars hcl dockerfile svg png jpg jpeg gif webp ico"
+  ).split(/\s+/),
+)
+const KNOWN_EXTENSIONLESS_FILES = /^(?:Makefile|Dockerfile|Containerfile|Gemfile|Rakefile|Procfile|Podfile|Brewfile|Justfile|Taskfile|LICENSE|CODEOWNERS|BUILD|WORKSPACE|go\.work)$/
+
+export type PathKind = "file" | "dir" | undefined
+
 function looksLikeFilePath(candidate: string): boolean {
   const s = candidate.trim()
   if (!s || s.length > 260) return false
   if (/\s/.test(s)) return false
   if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("--")) return false
+  // Symbols / expressions, not paths: `!e.Disabled`, `foo()`, `a=b`, `x->y`, `ns::f`, `$VAR`, `<T>`
+  if (/^[!$@#&=<>]|[(){}\[\]=,;'"|<>]|::|->/.test(s)) return false
   if (/^v?\d+(?:\.\d+)+$/.test(s)) return false
   if (
     s.startsWith("/") &&
@@ -360,7 +474,29 @@ function looksLikeFilePath(candidate: string): boolean {
     return false
   }
   if (/^(?:create|modify|delete|update|add|new|edit|read|run)$/i.test(s)) return false
+  if (KNOWN_EXTENSIONLESS_FILES.test(s)) return true
   return s.includes("/") || s.includes("*") || /[a-zA-Z0-9_-]+\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(s)
+}
+
+/**
+ * A candidate is only kept when it is verifiably a path: it exists on disk, contains a glob, or its
+ * basename has a known source extension / well-known extensionless name. This drops symbol names that
+ * merely look like `a.b` (`TemplateBriefComposer.Compose`, `p.TS`, `anchors.ios`) and prose like `if/elif`.
+ * Existing directories become `dir/**` so a Scope Guard never blocks the files inside them.
+ */
+function acceptPlanPath(raw: string, statPath?: (p: string) => PathKind): string | undefined {
+  const norm = normalizeRelPath(raw)
+  if (!norm) return undefined
+  const kind = statPath?.(norm)
+  if (kind === "dir") return norm.endsWith("/**") ? norm : `${norm}/**`
+  if (kind === "file") return norm
+  if (norm.includes("*")) return norm
+  const base = path.posix.basename(norm)
+  if (KNOWN_EXTENSIONLESS_FILES.test(base)) return norm
+  if (base.startsWith(".") && base.length > 1) return norm // dotfiles: .env.example, .eslintrc
+  const dot = base.lastIndexOf(".")
+  if (dot > 0 && KNOWN_FILE_EXTS.has(base.slice(dot + 1))) return norm
+  return undefined
 }
 
 function normalizeRelPath(p: string): string {
@@ -398,8 +534,16 @@ function* iterateSection(content: string, matches: SectionMatcher): Generator<{ 
   }
 }
 
-export function parseAllowedFilesFromPlanContent(content: string): string[] {
+export function parseAllowedFilesFromPlanContent(
+  content: string,
+  statPath?: (p: string) => PathKind,
+): string[] {
   const found = new Set<string>()
+  const add = (raw: string) => {
+    if (!looksLikeFilePath(raw)) return
+    const accepted = acceptPlanPath(raw, statPath)
+    if (accepted) found.add(accepted)
+  }
   const isAllowedSection = (title: string) =>
     title.includes("allowed files") ||
     title.includes("file-by-file") ||
@@ -408,15 +552,9 @@ export function parseAllowedFilesFromPlanContent(content: string): string[] {
     title.includes("文件清单")
   for (const { line, inFence } of iterateSection(content, isAllowedSection)) {
     if (inFence) continue
-    for (const match of line.matchAll(/`([^`]+)`/g)) {
-      const raw = match[1]!.trim()
-      if (looksLikeFilePath(raw)) found.add(normalizeRelPath(raw))
-    }
+    for (const match of line.matchAll(/`([^`]+)`/g)) add(match[1]!.trim())
     const bulletMatch = line.match(/^\s*[-*]\s+(?:\[.\]\s+)?([^\s`():：]+)(?:\s|$)/)
-    if (bulletMatch) {
-      const raw = bulletMatch[1]!.trim()
-      if (looksLikeFilePath(raw)) found.add(normalizeRelPath(raw))
-    }
+    if (bulletMatch) add(bulletMatch[1]!.trim())
   }
   return Array.from(found)
 }
@@ -471,6 +609,8 @@ export interface ABEffortPreset {
   reviewVariant: "low" | "medium" | "high"
   /** Max LLM turns for read-only blind reviewers before appending a hard converge-now budget nudge. */
   reviewStepBudget: number
+  /** Wall-clock budget (ms) for read-only blind reviewers before the same converge-now nudge. */
+  reviewTimeBudgetMs: number
 }
 
 export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
@@ -482,6 +622,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     modelBVariant: "low",
     reviewVariant: "low",
     reviewStepBudget: 6,
+    reviewTimeBudgetMs: 3 * 60_000,
   },
   medium: {
     planReviewMode: "auto",
@@ -492,6 +633,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     modelBVariant: "medium",
     reviewVariant: "low",
     reviewStepBudget: 7,
+    reviewTimeBudgetMs: 5 * 60_000,
   },
   high: {
     planReviewMode: "always",
@@ -501,6 +643,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     modelBVariant: "medium",
     reviewVariant: "medium",
     reviewStepBudget: 11,
+    reviewTimeBudgetMs: 8 * 60_000,
   },
 }
 
@@ -521,13 +664,88 @@ export function parseEffort(val: unknown): ABEffort | undefined {
  * Append `#variant` to a `provider/model` spec ONLY when the spec does not already carry an explicit `#variant`.
  * User-specified variants (e.g. `google/gemini-2.5-pro#xhigh`) are always preserved untouched.
  */
-export function applyDefaultVariant(modelSpec: string, variant: string | undefined): string {
+export function applyDefaultVariant(
+  modelSpec: string,
+  variant: string | undefined,
+  /** When given, the variant is only appended if this returns true (the model actually declares it). */
+  supportsVariant?: (modelSpec: string, variant: string) => boolean,
+): string {
   const trimmed = modelSpec.trim()
   if (!trimmed || !variant) return trimmed
   const slashIdx = trimmed.indexOf("/")
   if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return trimmed
   if (trimmed.includes("#")) return trimmed
-  return `${trimmed}#${variant.trim()}`
+  const v = variant.trim()
+  if (supportsVariant && !supportsVariant(trimmed, v)) return trimmed
+  return `${trimmed}#${v}`
+}
+
+/**
+ * Collect `provider/model -> declared variant names` from opencode.json-shaped objects
+ * (`providers` in V2, `provider` in V1). Models without a `variants` map are omitted.
+ */
+export function collectDeclaredVariants(configs: unknown[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>()
+  for (const raw of configs) {
+    if (!raw || typeof raw !== "object") continue
+    const obj = raw as Record<string, any>
+    for (const providers of [obj.providers, obj.provider]) {
+      if (!providers || typeof providers !== "object") continue
+      for (const [pid, pCfg] of Object.entries(providers)) {
+        const models = (pCfg as any)?.models
+        if (!models || typeof models !== "object") continue
+        for (const [mid, mCfg] of Object.entries(models)) {
+          const variants = (mCfg as any)?.variants
+          if (!variants || typeof variants !== "object") continue
+          const names = Object.keys(variants)
+          if (names.length === 0) continue
+          const key = `${pid}/${mid}`
+          const set = out.get(key) ?? new Set<string>()
+          for (const n of names) set.add(n)
+          out.set(key, set)
+        }
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Host-provided code-mode namespaces (OpenCode API, automations, media generation). Not declared in
+ * opencode.json, so they are listed here; harmless when a host build does not register them.
+ */
+export const HOST_CODEMODE_NAMESPACES = ["opencode", "automation", "generate_image", "generate_video"]
+
+/** MCP server names from opencode.json-shaped objects: V2 `mcp.servers.<name>`, V1 `mcp.<name>`. */
+export function collectMcpServerNames(configs: unknown[]): string[] {
+  const out = new Set<string>()
+  for (const raw of configs) {
+    const mcp = (raw as any)?.mcp
+    if (!mcp || typeof mcp !== "object") continue
+    const servers = mcp.servers && typeof mcp.servers === "object" ? mcp.servers : mcp
+    for (const name of Object.keys(servers)) if (name && name !== "servers") out.add(name)
+  }
+  return Array.from(out)
+}
+
+/**
+ * Permission rules that hide every MCP / host code-mode tool from an agent. The host drops a tool from
+ * both the direct tool list and the code-mode catalogue when its id is denied (glob match on the action),
+ * and it registers MCP tools as `<server>_<tool>` (non-identifier chars sanitized to `_`).
+ * NOTE: deny the tools, never `execute` itself: with code mode off the host exposes every MCP tool
+ * as a separate direct tool, which costs far more context than the compact code-mode catalogue.
+ */
+export function mcpToolDenyRules(serverNames: string[]): { action: string; resource: string; effect: "deny" }[] {
+  const prefixes = new Set<string>()
+  for (const name of [...serverNames, ...HOST_CODEMODE_NAMESPACES]) {
+    prefixes.add(name)
+    prefixes.add(name.replace(/[^A-Za-z0-9_]/g, "_"))
+  }
+  return Array.from(prefixes).flatMap((ns) => [
+    { action: ns, resource: "*", effect: "deny" as const },
+    { action: `${ns}_*`, resource: "*", effect: "deny" as const },
+    { action: `${ns}.*`, resource: "*", effect: "deny" as const },
+  ])
 }
 
 export function formatDurationMs(ms: number): string {
