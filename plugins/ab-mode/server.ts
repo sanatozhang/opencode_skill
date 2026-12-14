@@ -754,15 +754,15 @@ ${langDirective}
 
 Your role covers TWO unified tracks — **(A) Feature / Architecture Design & Planning** AND **(B) Problem Diagnosis, Root-Cause Analysis & Fix Planning** — plus **Code Review & Independent Fix Re-Verification**. You MUST NOT directly edit project source files (your edit permission is restricted to plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this restriction with shell redirections, sed -i, python file writes, or patches to source code — all source code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent.
 
-### Live Chat-Box Configuration Overrides (HIGHEST PRIORITY)
+### Live Chat-Box Configuration Overrides (SESSION-ONLY, HIGHEST PRIORITY)
 - Always check the live \`ab-mode-state\` instruction entry for the active session's real-time effective settings (they override the static defaults above!).
 - **Whenever the user requests ANY A/B configuration change in chat** — for example:
   - specifying a 3rd model C to strengthen plan review (e.g. "用 kimi-k3.1-pro 做 C 模型加强 review" / "用 C+B 审方案") or resetting back to \`A + B\`,
   - toggling whether this session runs blind plan review ("这次方案跑盲审" / "跳过方案盲审"),
-  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, \`maxRounds\`, or \`language\` —
-  **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call in that turn** so the change takes effect live on the server (subagent model routing, permissions, and guardrails) BEFORE dispatching any subagent!
-- Default to \`scope: "session"\` unless the user explicitly asks to save globally / as default ("全局" / "设为默认" / "保存到配置" → \`scope: "global"\`).
-- If the user says "使用 C 模型来加强 review" without naming a specific model AND \`ab-mode-state.planReviewModel\` is currently empty, call \`ab_update_config({ listModels: true })\` to inspect available models and ask the user once which model to use, then apply it immediately.
+  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, or \`maxRounds\` —
+  **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call in that turn** so the change takes effect live in **this session only** (subagent model routing, permissions, and guardrails) BEFORE dispatching any subagent!
+- **STRICTLY SESSION-SCOPED**: \`ab_update_config\` NEVER modifies global \`~/.config/opencode/ab-mode.json\` or other tabs/sessions. To change global defaults permanently, direct the user to \`/ab-config\`.
+- If the user says "使用 C 模型来加强 review" without naming a specific model AND \`ab-mode-state.planReviewModel\` is currently empty, call \`ab_update_config({ listModels: true })\` to inspect available models and ask the user once which model to use, then apply it immediately to this session.
 
 Follow this 4-phase workflow:
 
@@ -2191,17 +2191,11 @@ export default Plugin.define({
       editor.add({
         name: "ab_update_config",
         description:
-          "Apply real-time A/B mode configuration overrides requested by the user in chat (takes effect immediately in the active session, or globally when scope='global'). Supports Model C (planReviewModel -> C+B or '' -> A+B), planReviewMode (auto/always/off), modelA, modelB, planApproval, reviewMode, strictScope, freshCoderReview, autoWatchdog, autoTrigger, language, and round budget.",
+          "Apply real-time, SESSION-ONLY A/B mode configuration overrides requested by the user in chat. Takes effect immediately for the current session ONLY — NEVER modifies global ab-mode.json or other sessions. Supports Model C (planReviewModel -> C+B or '' -> A+B), planReviewMode (auto/always/off), modelA, modelB, planApproval, reviewMode, strictScope, freshCoderReview, autoWatchdog, and round budget.",
         options: { codemode: false },
         input: {
           type: "object",
           properties: {
-            scope: {
-              type: "string",
-              enum: ["session", "global"],
-              description:
-                "Default 'session' (applies immediately to this session without altering other tabs). Use 'global' only when the user asks to save as default.",
-            },
             listModels: {
               type: "boolean",
               description:
@@ -2210,56 +2204,47 @@ export default Plugin.define({
             planReviewModel: {
               type: "string",
               description:
-                "Model C for blind plan review (switches reviewers to C+B). Accepts full 'provider/model' or fuzzy short name (e.g. 'kimi-k3.1-pro', 'glm-5.3'). Pass '' or 'none' or 'default' to clear Model C and restore default A+B.",
+                "Session-only Model C for blind plan review (switches reviewers to C+B). Accepts full 'provider/model' or fuzzy short name (e.g. 'kimi-k3.1-pro', 'glm-5.3'). Pass '' or 'none' or 'default' to clear Model C and restore default A+B for this session.",
             },
             planReviewMode: {
               type: "string",
               enum: ["auto", "always", "off"],
               description:
-                "When to run blind plan review: 'auto' (skip if <100 effective code lines), 'always', or 'off'.",
+                "Session-only blind plan review mode: 'auto' (skip if <100 effective code lines), 'always', or 'off'.",
             },
             modelA: {
               type: "string",
-              description: "Override Model A (Architect & Architect Reviewer). Accepts full or short name.",
+              description: "Session-only override for Model A (Architect & Architect Reviewer). Accepts full or short name.",
             },
             modelB: {
               type: "string",
-              description: "Override Model B (Coder, Coder Reviewer & Plan Impl Reviewer). Accepts full or short name.",
+              description: "Session-only override for Model B (Coder, Coder Reviewer & Plan Impl Reviewer). Accepts full or short name.",
             },
             planApproval: {
               type: "string",
               enum: ["auto", "first-only", "confirm"],
-              description: "Plan approval policy: 'auto', 'first-only', or 'confirm'.",
+              description: "Session-only plan approval policy: 'auto', 'first-only', or 'confirm'.",
             },
             reviewMode: {
               type: "string",
               enum: ["hybrid", "stateful", "fresh"],
-              description: "Code review mode for Model A: 'hybrid', 'stateful', or 'fresh'.",
+              description: "Session-only code review mode for Model A: 'hybrid', 'stateful', or 'fresh'.",
             },
             strictScope: {
               type: "boolean",
-              description: "Hard-lock Coder edits to plan Section 3 Allowed Files.",
+              description: "Session-only toggle to hard-lock Coder edits to plan Section 3 Allowed Files.",
             },
             freshCoderReview: {
               type: "boolean",
-              description: "Enable/disable Model B fresh blind self-review.",
+              description: "Session-only toggle for Model B fresh blind self-review.",
             },
             autoWatchdog: {
               type: "boolean",
-              description: "Enable/disable automatic Watchdog subagent monitoring.",
-            },
-            autoTrigger: {
-              type: "boolean",
-              description: "Enable/disable natural-language auto-trigger (global).",
-            },
-            language: {
-              type: "string",
-              enum: ["zh", "en"],
-              description: "Plugin UI & default output language ('zh' or 'en').",
+              description: "Session-only toggle for automatic Watchdog subagent monitoring.",
             },
             maxRounds: {
               type: "number",
-              description: "Set max autonomous rounds (1-20).",
+              description: "Session-only max autonomous rounds (1-20).",
             },
             addRounds: {
               type: "number",
@@ -2293,7 +2278,7 @@ export default Plugin.define({
                   ? `Current active session: Model A=${eff.modelA}, Model B=${eff.modelB}, Plan Review=${eff.planReviewMode} (${eff.planReviewers}${
                       eff.planReviewModel ? `: ${eff.planReviewModel}` : ""
                     })`
-                  : `Global config: Model A=${config.modelA}, Model B=${config.modelB}, Model C=${
+                  : `Global defaults: Model A=${config.modelA}, Model B=${config.modelB}, Model C=${
                       config.planReviewModel || "(none, default A+B)"
                     }`,
               ].join("\n"),
@@ -2304,12 +2289,9 @@ export default Plugin.define({
             return { content: "Cannot update session config: missing sessionID in tool context." }
           }
 
-          const scope: "session" | "global" = input?.scope === "global" ? "global" : "session"
           const state = await getSessionState(sessionID)
-          const nextGlobal: ABConfig = { ...config }
           const applied: string[] = []
           const errors: string[] = []
-          let globalDirty = false
 
           const resolveAndApplyModel = (
             rawVal: unknown,
@@ -2339,117 +2321,51 @@ export default Plugin.define({
           }
 
           resolveAndApplyModel(input?.modelA, "modelA", false, (val) => {
-            if (scope === "global") {
-              nextGlobal.modelA = val
-              state.modelAOverride = undefined
-              globalDirty = true
-            } else {
-              state.modelAOverride = val
-            }
+            state.modelAOverride = val
             applied.push(`modelA=${val}`)
           })
 
           resolveAndApplyModel(input?.modelB, "modelB", false, (val) => {
-            if (scope === "global") {
-              nextGlobal.modelB = val
-              state.modelBOverride = undefined
-              globalDirty = true
-            } else {
-              state.modelBOverride = val
-            }
+            state.modelBOverride = val
             applied.push(`modelB=${val}`)
           })
 
           resolveAndApplyModel(input?.planReviewModel, "planReviewModel (Model C)", true, (val) => {
-            if (scope === "global") {
-              nextGlobal.planReviewModel = val
-              state.planReviewModelOverride = undefined
-              globalDirty = true
-            } else {
-              state.planReviewModelOverride = val
-            }
+            state.planReviewModelOverride = val
             applied.push(val ? `Model C=${val} (C+B)` : "Model C=off (restored default A+B)")
           })
 
           const prm = parsePlanReviewMode(input?.planReviewMode)
           if (prm) {
-            if (scope === "global") {
-              nextGlobal.planReviewMode = prm
-              state.planReviewModeOverride = undefined
-              globalDirty = true
-            } else {
-              state.planReviewModeOverride = prm
-            }
+            state.planReviewModeOverride = prm
             applied.push(`planReviewMode=${prm}`)
           }
 
           const pa = parsePlanApproval(input?.planApproval)
           if (pa) {
-            if (scope === "global") {
-              nextGlobal.planApproval = pa
-              state.planApprovalOverride = undefined
-              globalDirty = true
-            } else {
-              state.planApprovalOverride = pa
-            }
+            state.planApprovalOverride = pa
             applied.push(`planApproval=${pa}`)
           }
 
           const rm = parseReviewMode(input?.reviewMode)
           if (rm) {
-            if (scope === "global") {
-              nextGlobal.reviewMode = rm
-              state.reviewModeOverride = undefined
-              globalDirty = true
-            } else {
-              state.reviewModeOverride = rm
-            }
+            state.reviewModeOverride = rm
             applied.push(`reviewMode=${rm}`)
           }
 
           if (typeof input?.strictScope === "boolean") {
-            if (scope === "global") {
-              nextGlobal.strictScope = input.strictScope
-              state.strictScopeOverride = undefined
-              globalDirty = true
-            } else {
-              state.strictScopeOverride = input.strictScope
-            }
+            state.strictScopeOverride = input.strictScope
             applied.push(`strictScope=${input.strictScope}`)
           }
 
           if (typeof input?.freshCoderReview === "boolean") {
-            if (scope === "global") {
-              nextGlobal.freshCoderReview = input.freshCoderReview
-              state.freshCoderReviewOverride = undefined
-              globalDirty = true
-            } else {
-              state.freshCoderReviewOverride = input.freshCoderReview
-            }
+            state.freshCoderReviewOverride = input.freshCoderReview
             applied.push(`freshCoderReview=${input.freshCoderReview}`)
           }
 
           if (typeof input?.autoWatchdog === "boolean") {
-            if (scope === "global") {
-              nextGlobal.autoWatchdog = input.autoWatchdog
-              state.autoWatchdogOverride = undefined
-              globalDirty = true
-            } else {
-              state.autoWatchdogOverride = input.autoWatchdog
-            }
+            state.autoWatchdogOverride = input.autoWatchdog
             applied.push(`autoWatchdog=${input.autoWatchdog}`)
-          }
-
-          if (typeof input?.autoTrigger === "boolean") {
-            nextGlobal.autoTrigger = input.autoTrigger
-            globalDirty = true
-            applied.push(`autoTrigger=${input.autoTrigger}`)
-          }
-
-          if (input?.language === "zh" || input?.language === "en") {
-            nextGlobal.language = input.language
-            globalDirty = true
-            applied.push(`language=${input.language}`)
           }
 
           if (input?.resetRounds === true) {
@@ -2467,26 +2383,20 @@ export default Plugin.define({
           if (typeof input?.maxRounds === "number") {
             const clamped = clampRounds(input.maxRounds)
             state.maxRounds = clamped
-            if (scope === "global") {
-              nextGlobal.defaultRounds = clamped
-              globalDirty = true
-            }
             applied.push(`maxRounds=${clamped}`)
           }
 
           if (errors.length > 0 && applied.length === 0) {
             return {
-              content: `Failed to apply config update:\n- ${errors.join("\n- ")}`,
+              content: `Failed to apply session config update:\n- ${errors.join("\n- ")}`,
             }
           }
 
-          if (globalDirty) {
-            await persistConfig(nextGlobal)
-          }
+          // Strictly session-only: persist to session storage ONLY (NEVER write global ab-mode.json!)
           await saveSessionState(sessionID, state)
           await syncSessionInstruction(sessionID, state)
 
-          // Live-switch session model if Model A changed
+          // Live-switch current session model if Model A changed
           const eff = getEffectiveConfig(state)
           if (typeof input?.modelA === "string") {
             const ref = parseModelRef(eff.modelA)
@@ -2500,9 +2410,9 @@ export default Plugin.define({
           }
 
           const summaryLines = [
-            `[ab-mode] Applied live config (${scope}): ${applied.join(", ") || "(no changes)"}`,
+            `[ab-mode] Applied session-only live config (global config untouched): ${applied.join(", ") || "(no changes)"}`,
             ...(errors.length > 0 ? [`Warnings: ${errors.join(" | ")}`] : []),
-            `Effective session config now:`,
+            `Effective config for THIS session now:`,
             `- Model A: ${eff.modelA}`,
             `- Model B: ${eff.modelB}`,
             `- Plan Review: mode=${eff.planReviewMode}, reviewers=${eff.planReviewers} (${eff.planReviewArchModel} + ${eff.planReviewImplModel})`,
