@@ -30,7 +30,7 @@ const TRACKED_SUBAGENTS = new Set([
 ])
 
 const HARD_MIN_ROUNDS = 1
-const HARD_MAX_ROUNDS = 5
+const HARD_MAX_ROUNDS = 20
 const MAX_FRESH_CODER_REVIEWS_PER_ROUND = 2
 const IN_FLIGHT_TTL_MS = 30_000
 const MAX_RECENT_EVENTS = 25
@@ -601,10 +601,10 @@ ${buildReviewModeGuidance(config)}
      - Re-invoke \`subagent\` with \`agent: "${CODER_AGENT_ID}"\` — for follow-up fixes on a specific module, pass THAT module coder's previous \`sessionID\` so it retains its KV cache & context (multiple independent module fixes may again run in parallel in the same turn as a single round!).
      - Briefly tell the user what blocking issues were found and that Round N+1 has been dispatched, then wait for the result.
 
-### Phase 4 — Round Cap Reached
-If \`roundsUsed >= maxRounds\` (enforced by a hard permission deny):
-- Stop the loop immediately.
-- Summarize what is already solid, list the remaining unresolved blocking issues with exact file references, and ask the user how to proceed (e.g. open \`/ab-config\` to add rounds up to ${HARD_MAX_ROUNDS}, switch to \`build\` for direct edits, or accept as-is).
+### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
+If \`roundsUsed >= maxRounds\` during an unattended autonomous loop:
+- Pause automatic dispatch and summarize what is already solid, plus the remaining unresolved blocking issues with exact file references.
+- Do NOT push the user to leave A/B mode! Tell the user they can simply reply **"继续"** (or **"再加 N 轮"**) right here in chat to automatically expand the round budget and keep working in A/B mode, or adjust rounds via \`/ab-config\`.
 
 ### Automatic Watchdog & Subagent Self-Healing
 If the plugin wakes you with an \`[ab-mode WATCHDOG]\` alert because a subagent has been silent for a long time or is waiting on permission:
@@ -836,10 +836,39 @@ export default Plugin.define({
     const fileConfig = readConfigFile()
     const storedConfig = await ctx.storage.get("config")
     let config: ABConfig = fileConfig ?? normalizeConfig(storedConfig)
+    let configFileMtimeMs = 0
+    try {
+      if (fs.existsSync(CONFIG_FILE)) configFileMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs
+    } catch {
+      // Ignore.
+    }
     if (!fileConfig) {
       writeConfigFile(config)
+      try {
+        configFileMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs
+      } catch {
+        // Ignore.
+      }
     }
     await ctx.storage.set("config", config as unknown as Record<string, unknown>)
+
+    // Sync config across all open project tabs whenever ~/.config/opencode/ab-mode.json changes
+    const refreshConfigFromDisk = (): ABConfig => {
+      try {
+        if (!fs.existsSync(CONFIG_FILE)) return config
+        const mtime = fs.statSync(CONFIG_FILE).mtimeMs
+        if (mtime !== configFileMtimeMs) {
+          const fresh = readConfigFile()
+          if (fresh) {
+            config = fresh
+            configFileMtimeMs = mtime
+          }
+        }
+      } catch {
+        // Non-fatal.
+      }
+      return config
+    }
 
     const inFlightTimestamps = new Map<string, number[]>()
     const getActiveInFlight = (sessionID: string): number => {
@@ -892,11 +921,16 @@ export default Plugin.define({
         return { items }
       },
       getConfig: async (input) => {
+        refreshConfigFromDisk()
         const { sessionID } = (input ?? {}) as { sessionID?: string }
         if (!sessionID) {
           return { config: { ...config }, session: null }
         }
         const state = await getSessionState(sessionID)
+        if (config.defaultRounds > state.maxRounds) {
+          state.maxRounds = config.defaultRounds
+          await saveSessionState(sessionID, state)
+        }
         const childID = latestCoderByParent.get(sessionID) ?? state.coderSessionID
         const audit = childID ? coderAudits.get(childID) : undefined
         return {
@@ -940,9 +974,12 @@ export default Plugin.define({
 
         if (raw.sessionID) {
           const state = await getSessionState(raw.sessionID)
-          if (typeof raw.defaultRounds === "number" && state.roundsUsed === 0) {
-            state.maxRounds = next.defaultRounds
-            await saveSessionState(raw.sessionID, state)
+          if (typeof raw.defaultRounds === "number") {
+            // Apply raised defaultRounds immediately to active sessions too (user config always wins!)
+            if (state.roundsUsed === 0 || next.defaultRounds > state.maxRounds) {
+              state.maxRounds = next.defaultRounds
+              await saveSessionState(raw.sessionID, state)
+            }
           }
           // If current session is in architect mode and Model A changed, switch session model live
           if (typeof raw.modelA === "string" && !state.modelAOverride) {
@@ -1362,6 +1399,11 @@ export default Plugin.define({
       config = next
       selfWriting = true
       writeConfigFile(config)
+      try {
+        if (fs.existsSync(CONFIG_FILE)) configFileMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs
+      } catch {
+        // Ignore.
+      }
       setTimeout(() => {
         selfWriting = false
       }, 300)
@@ -1641,18 +1683,84 @@ export default Plugin.define({
       })
     })
 
-    // 2. Natural-language auto-trigger in prompt admission
+    // 2. Prompt admission:
+    //    (a) User Supremacy in Architect mode: explicit user round overrides OR any follow-up
+    //        prompt after hitting the autonomous round cap automatically expands rounds so the
+    //        user NEVER gets hard-blocked out of A/B mode!
+    //    (b) Natural-language auto-trigger when not yet in Architect mode.
+    const USER_ACCEPT_STOP_RE =
+      /^(?:算了|不用改了|就这样吧|先这样|停止|取消|不用继续|accept|stop|cancel|leave it)[\s!！。.?？,，]*$/i
+
     await ctx.session.hook("prompt", async (event: any) => {
       try {
-        if (!config.autoTrigger) return
-        const text = String(event?.prompt?.text ?? "")
-        if (!matchesAutoTrigger(text)) return
+        refreshConfigFromDisk()
+        const text = String(event?.prompt?.text ?? "").trim()
         const sessionID: string | undefined = event?.sessionID
         if (!sessionID) return
 
         const sessionResp = await ctx.session.get({ sessionID })
         const currentAgent = (sessionResp as any)?.data?.agent ?? (sessionResp as any)?.agent
-        if (currentAgent === ARCHITECT_AGENT_ID) return
+
+        // (a) Already in Architect mode -> user instructions ALWAYS take priority over round soft cap
+        if (currentAgent === ARCHITECT_AGENT_ID) {
+          const state = await getSessionState(sessionID)
+          let changed = false
+
+          // Sync raised global defaultRounds into active session automatically
+          if (config.defaultRounds > state.maxRounds) {
+            state.maxRounds = config.defaultRounds
+            changed = true
+          }
+
+          // Parse explicit user directives to reset / add / set rounds
+          const resetMatch = /(?:重置|清零)(?:本会话)?轮次|reset\s+rounds/i.test(text)
+          const addMatch = text.match(
+            /(?:再加|增加|多给|加|扩容|\+)\s*(\d{1,2})\s*(?:轮|次|rounds?)/i,
+          )
+          const setMatch = text.match(
+            /(?:扩到|调到|设为|改为|上限(?:改为|设为|调到)?|rounds?\s*[=:为]?)\s*(\d{1,2})\s*(?:轮|次)?/i,
+          )
+          const genericExpand = /(?:扩容|增加轮数|提高轮数|放开轮数|多跑几轮|加轮数|add\s+rounds?|more\s+rounds?)/i.test(
+            text,
+          )
+
+          if (resetMatch) {
+            state.roundsUsed = 0
+            state.lastWaveKey = undefined
+            state.lastWaveAt = undefined
+            changed = true
+          } else if (addMatch) {
+            const delta = Math.max(1, Number.parseInt(addMatch[1], 10))
+            state.maxRounds = clampRounds(Math.max(state.maxRounds, state.roundsUsed) + delta)
+            changed = true
+          } else if (setMatch) {
+            const target = Number.parseInt(setMatch[1], 10)
+            if (Number.isInteger(target) && target >= 1) {
+              state.maxRounds = clampRounds(Math.max(target, state.roundsUsed + 1))
+              changed = true
+            }
+          } else if (genericExpand) {
+            state.maxRounds = clampRounds(
+              Math.max(state.maxRounds, state.roundsUsed) + Math.max(2, config.defaultRounds),
+            )
+            changed = true
+          } else if (state.roundsUsed >= state.maxRounds && !USER_ACCEPT_STOP_RE.test(text)) {
+            // User replied to continue after autonomous cap paused: auto-grant fresh rounds!
+            state.maxRounds = clampRounds(state.roundsUsed + Math.max(1, config.defaultRounds))
+            changed = true
+          }
+
+          if (changed) {
+            await saveSessionState(sessionID, state)
+            await syncSessionInstruction(sessionID, state)
+            event.prompt.text = `${event.prompt.text}\n\n[ab-mode: User instruction updated round budget to ${state.roundsUsed}/${state.maxRounds} (remaining: ${Math.max(0, state.maxRounds - state.roundsUsed)}). Stay in A/B Architect mode and proceed with dispatching '${CODER_AGENT_ID}' as needed.]`
+          }
+          return
+        }
+
+        // (b) Natural-language auto-trigger into Architect mode
+        if (!config.autoTrigger) return
+        if (!matchesAutoTrigger(text)) return
 
         const state: ABSessionState = {
           maxRounds: config.defaultRounds,
@@ -1669,9 +1777,9 @@ export default Plugin.define({
         }
         await syncSessionInstruction(sessionID, state)
 
-        event.prompt.text = `${text}\n\n[ab-mode auto-activated: Begin your reply with one brief blockquote line noting that A/B mode was automatically activated (Model A: ${config.modelA}, Model B: ${config.modelB}, up to ${state.maxRounds} rounds, reviewMode: ${config.reviewMode}, Tab to switch back to Build), then immediately address the user's request in Phase 1 (brainstorm & clarify key decisions before drafting the plan).]`
+        event.prompt.text = `${event.prompt.text}\n\n[ab-mode auto-activated: Begin your reply with one brief blockquote line noting that A/B mode was automatically activated (Model A: ${config.modelA}, Model B: ${config.modelB}, up to ${state.maxRounds} rounds, reviewMode: ${config.reviewMode}, Tab to switch back to Build), then immediately address the user's request in Phase 1 (brainstorm & clarify key decisions before drafting the plan).]`
       } catch {
-        // Auto-trigger must never fail prompt submission.
+        // Prompt hook must never fail prompt submission.
       }
     })
 
@@ -1687,17 +1795,22 @@ export default Plugin.define({
     // 3. Permission guardrails
     await ctx.permission.hook("evaluate", async (event) => {
       try {
+        refreshConfigFromDisk()
         if (event.action === "subagent" && event.resources.includes(CODER_AGENT_ID)) {
           const state = await getSessionState(event.sessionID)
+          // Honor any raised global defaultRounds immediately (never hold stale lower cap!)
+          if (config.defaultRounds > state.maxRounds) {
+            state.maxRounds = config.defaultRounds
+            await saveSessionState(event.sessionID, state)
+            await syncSessionInstruction(event.sessionID, state)
+          }
           const waveKey = event.source?.messageID
           const now = Date.now()
-          // Parallel dispatches in the SAME wave do not consume extra rounds!
-          if (!isSameWave(state, waveKey, now)) {
-            const inFlight = getActiveInFlight(event.sessionID)
-            if (state.roundsUsed + (inFlight > 0 ? 1 : 0) >= state.maxRounds) {
-              event.effect = "deny"
-              event.message = `[ab-mode] 已达到本任务最大迭代轮数上限（${state.roundsUsed}/${state.maxRounds}，硬上限 ${HARD_MAX_ROUNDS}）。请停止自动派发 ${CODER_AGENT_ID}，向用户汇报当前改动、测试状态与剩余阻塞问题。如需继续，用户可打开 \`/ab-config\` 调高本会话轮数（最多 ${HARD_MAX_ROUNDS} 轮）或重置轮次。`
-            }
+          // Parallel dispatches in the SAME wave do not consume extra rounds;
+          // check exact `roundsUsed >= maxRounds` (NO off-by-one `inFlight` self-counting!).
+          if (!isSameWave(state, waveKey, now) && state.roundsUsed >= state.maxRounds) {
+            event.effect = "deny"
+            event.message = `[ab-mode] 已达到当前自动迭代轮数上限（${state.roundsUsed}/${state.maxRounds}）。请先向用户汇报当前改动、测试状态与剩余阻塞问题。请告知用户：无需离开 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续派发 ${CODER_AGENT_ID}（也可打开 \`/ab-config\` 调整轮数，上限 ${HARD_MAX_ROUNDS} 轮）。`
           }
           return
         }

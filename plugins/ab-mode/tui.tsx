@@ -293,9 +293,9 @@ export default Plugin.define({
             category: "模型与流程",
           },
           {
-            title: `默认最大轮数: ${c.defaultRounds} 轮 (上限 5，通过即止)`,
+            title: `默认最大轮数: ${c.defaultRounds} 轮 (软上限，用户回复继续自动扩容，最高 20)`,
             value: "defaultRounds",
-            description: "修改全局默认最大 A↔B 迭代轮数",
+            description: "修改全局默认最大 A↔B 迭代轮数（同步应用到当前会话；用户指令优先级更高）",
             category: "模型与流程",
           },
           {
@@ -463,14 +463,16 @@ export default Plugin.define({
 
         if (choice === "defaultRounds") {
           const picked = await context.ui.dialog.select({
-            title: "选择默认最大迭代轮数 (上限，Review 无意见即停)",
+            title: "选择默认最大迭代轮数 (软上限，通过即止，用户回复继续自动扩容)",
             current: String(c.defaultRounds),
             options: [
               { title: "1 轮", value: "1", description: "单次实现 + Review" },
               { title: "2 轮", value: "2", description: "最多 1 次修复迭代" },
               { title: "3 轮（推荐）", value: "3", description: "默认平衡质量与成本" },
               { title: "4 轮", value: "4", description: "适合较复杂多文件任务" },
-              { title: "5 轮（硬上限）", value: "5", description: "最大允许迭代轮数" },
+              { title: "5 轮", value: "5", description: "适合大型多模块任务" },
+              { title: "8 轮", value: "8", description: "重型工程连续迭代" },
+              { title: "10 轮", value: "10", description: "超长自主迭代上限" },
             ],
           })
           if (picked && Number(picked) !== c.defaultRounds) {
@@ -480,7 +482,7 @@ export default Plugin.define({
             })
             context.ui.toast.show({
               title: "A/B Config",
-              message: `默认最大轮数已设为 ${picked}`,
+              message: `默认最大轮数已设为 ${picked}（当前会话已同步生效）`,
               variant: "success",
               duration: 2500,
             })
@@ -557,23 +559,28 @@ export default Plugin.define({
 
         if (choice === "session:rounds" && sessionID && s) {
           const picked = await context.ui.dialog.select({
-            title: `本会话轮次管理 (已用 ${s.roundsUsed} / 上限 ${s.maxRounds})`,
+            title: `本会话轮次管理 (已用 ${s.roundsUsed} / 上限 ${s.maxRounds}，对话中回复「继续」也会自动扩容)`,
             options: [
+              {
+                title: "本会话上限 +3 轮 (最高 20)",
+                value: "add:3",
+                description: "保留上下文与计划，立刻追加 3 轮修复机会",
+              },
+              {
+                title: "本会话上限 +1 轮 (最高 20)",
+                value: "add:1",
+                description: "触顶时临时增加 1 轮修复机会",
+              },
               {
                 title: "重置轮次 (0) 并开启新任务",
                 value: "reset",
                 description: "清零已用轮次、解绑旧 Coder 子会话和白名单",
               },
-              {
-                title: "本会话上限 +1 轮 (最高 5)",
-                value: "add:1",
-                description: "触顶时临时增加 1 轮修复机会",
-              },
-              { title: "设为 1 轮", value: "set:1" },
-              { title: "设为 2 轮", value: "set:2" },
               { title: "设为 3 轮", value: "set:3" },
-              { title: "设为 4 轮", value: "set:4" },
               { title: "设为 5 轮", value: "set:5" },
+              { title: "设为 8 轮", value: "set:8" },
+              { title: "设为 10 轮", value: "set:10" },
+              { title: "设为 20 轮", value: "set:20" },
             ],
           })
           if (picked) {

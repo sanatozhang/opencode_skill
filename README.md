@@ -16,7 +16,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - `coder`（子 Agent，Model B）：全能力编码执行，支持大 Plan 按互斥文件归属**多 Coder 并发**（同波次只计 1 轮），交付前自测 + diff 检查 + 自我反思
   - `coder-review`（子 Agent，Model B 零上下文盲审）：只读独立复查改动与计划一致性
   - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审
-- **可配轮数、绝不强凑**：默认最多 3 轮（硬上限 5 轮），Review 通过立刻停止
+- **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮），在 `/ab-config` 调高默认轮数也会立刻同步生效到当前会话
 - **零 KV Cache 失效**：Server/TUI 动态状态不污染双端 System Prompt Prefix
 - **主界面实时监控 + 自动 Watchdog**：输入框上方展示所有在跑子 Agent 的实时工具与健康度；15 秒巡检卡死/待授权子会话并自动唤醒 Architect 自愈
 - **极简命令面（3 个命令）**
