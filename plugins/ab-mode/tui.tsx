@@ -47,13 +47,25 @@ function eventSymbol(kind: ABActivityItem["kind"]): string {
   return "✗"
 }
 
-function approvalLabel(mode: string): string {
+type ABLang = "zh" | "en"
+
+function approvalLabel(mode: string, lang: ABLang): string {
+  if (lang === "en") {
+    if (mode === "auto") return "auto (full auto, no pause)"
+    if (mode === "first-only") return "first-only (review first draft once)"
+    return "confirm (ask every time)"
+  }
   if (mode === "auto") return "auto (全自动不停顿)"
   if (mode === "first-only") return "first-only (只看第一版方案)"
   return "confirm (每次确认)"
 }
 
-function reviewModeLabel(mode: string): string {
+function reviewModeLabel(mode: string, lang: ABLang): string {
+  if (lang === "en") {
+    if (mode === "hybrid") return "hybrid (stateful + blind final review)"
+    if (mode === "fresh") return "fresh (zero-context blind every round)"
+    return "stateful (main session context only)"
+  }
   if (mode === "hybrid") return "hybrid (主会话核对 + 终审盲审)"
   if (mode === "fresh") return "fresh (每轮零上下文盲审)"
   return "stateful (仅主会话带上下文审)"
@@ -64,11 +76,21 @@ export default Plugin.define({
   setup(context) {
     const [itemsByChild, setItemsByChild] = createSignal<Record<string, ABSubagentLiveState>>({})
     const [now, setNow] = createSignal(Date.now())
+    const [uiLang, setUiLang] = createSignal<ABLang>("zh")
     const fetchedRoots = new Set<string>()
+
+    const tr = (zh: string, en: string) => (uiLang() === "en" ? en : zh)
 
     const tickTimer = setInterval(() => setNow(Date.now()), 1000)
 
     const rpc = context.client.rpc(ABModeRpc)
+    void rpc
+      .getConfig({})
+      .then((res) => {
+        const l = (res as ABGetConfigOutput)?.config?.language
+        if (l === "en" || l === "zh") setUiLang(l)
+      })
+      .catch(() => {})
     const unsubscribeActivity = rpc.events.on("activity", (event) => {
       const payload = event.data as ABSubagentLiveState
       if (!payload?.childSessionID) return
@@ -267,6 +289,9 @@ export default Plugin.define({
 
         const c = data.config
         const s = data.session
+        const curLang: ABLang = c.language === "en" ? "en" : "zh"
+        setUiLang(curLang)
+        const L = (zh: string, en: string) => (curLang === "en" ? en : zh)
 
         const options: Array<{
           title: string
@@ -275,105 +300,217 @@ export default Plugin.define({
           category: string
         }> = [
           {
-            title: `Model A（规划 & Review）: ${c.modelA}`,
+            title: `语言 / Language: ${curLang === "en" ? "English (en)" : "中文 (zh)"}`,
+            value: "language",
+            description: L(
+              "切换 A/B 模式界面、提示与 Architect 默认回复语言（中文 / English）",
+              "Switch A/B mode UI, notices & Architect default language (Chinese / English)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
+          },
+          {
+            title: L(`Model A（规划 & Review）: ${c.modelA}`, `Model A (Plan & Review): ${c.modelA}`),
             value: "modelA",
-            description: "展开选择 Model A（Architect & 盲审）",
-            category: "模型与流程",
+            description: L(
+              "展开选择 Model A（Architect & 盲审）",
+              "Select Model A (Architect & Blind Reviewer)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
           },
           {
-            title: `Model B（编码 & 盲自审）: ${c.modelB}`,
+            title: L(`Model B（编码 & 盲自审）: ${c.modelB}`, `Model B (Coder & Self-Review): ${c.modelB}`),
             value: "modelB",
-            description: "展开选择 Model B（Coder & 盲自审）",
-            category: "模型与流程",
+            description: L(
+              "展开选择 Model B（Coder & 盲自审）",
+              "Select Model B (Coder & Blind Self-Reviewer)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
           },
           {
-            title: `计划审批策略: ${approvalLabel(c.planApproval)}`,
+            title: L(
+              `计划审批策略: ${approvalLabel(c.planApproval, curLang)}`,
+              `Plan Approval: ${approvalLabel(c.planApproval, curLang)}`,
+            ),
             value: "planApproval",
-            description: "控制写完方案后是全自动、只看第一版，还是每次确认",
-            category: "模型与流程",
+            description: L(
+              "控制写完方案后是全自动、只看第一版，还是每次确认",
+              "Control pause policy after drafting a plan",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
           },
           {
-            title: `默认最大轮数: ${c.defaultRounds} 轮 (软上限，用户回复继续自动扩容，最高 20)`,
+            title: L(
+              `默认最大轮数: ${c.defaultRounds} 轮 (软上限，用户回复继续自动扩容，最高 20)`,
+              `Default Max Rounds: ${c.defaultRounds} (soft cap, user continue auto-expands up to 20)`,
+            ),
             value: "defaultRounds",
-            description: "修改全局默认最大 A↔B 迭代轮数（同步应用到当前会话；用户指令优先级更高）",
-            category: "模型与流程",
+            description: L(
+              "修改全局默认最大 A↔B 迭代轮数（同步应用到当前会话；用户指令优先级更高）",
+              "Default autonomous A↔B rounds (syncs to active session; user prompts override)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
           },
           {
-            title: `A 侧 Review 模式: ${reviewModeLabel(c.reviewMode)}`,
+            title: L(
+              `A 侧 Review 模式: ${reviewModeLabel(c.reviewMode, curLang)}`,
+              `Review Mode (Model A): ${reviewModeLabel(c.reviewMode, curLang)}`,
+            ),
             value: "reviewMode",
-            description: "控制 Model A 是否启用无上下文独立盲审",
-            category: "模型与流程",
+            description: L(
+              "控制 Model A 是否启用无上下文独立盲审",
+              "Control whether Model A runs fresh-context blind review",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
           },
           {
-            title: `B 侧无上下文盲自审: ${c.freshCoderReview ? "已开启" : "已关闭"}`,
+            title: L(
+              `B 侧无上下文盲自审: ${c.freshCoderReview ? "已开启" : "已关闭"}`,
+              `Blind Coder Self-Review: ${c.freshCoderReview ? "ON" : "OFF"}`,
+            ),
             value: "toggle:freshCoderReview",
-            description: "回车切换 — Coder 反思后再单开零上下文 B 盲审",
-            category: "护栏与开关",
+            description: L(
+              "回车切换 — Coder 反思后再单开零上下文 B 盲审",
+              "Toggle — spawn fresh zero-context coder-review before handoff",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
           },
           {
-            title: `文件白名单硬锁 (strictScope): ${c.strictScope ? "已开启" : "已关闭"}`,
+            title: L(
+              `文件白名单硬锁 (strictScope): ${c.strictScope ? "已开启" : "已关闭"}`,
+              `Strict Plan File Whitelist (strictScope): ${c.strictScope ? "ON" : "OFF"}`,
+            ),
             value: "toggle:strictScope",
-            description: "回车切换 — 拒绝 Coder 修改计划 Allowed Files 之外的文件",
-            category: "护栏与开关",
+            description: L(
+              "回车切换 — 拒绝 Coder 修改计划 Allowed Files 之外的文件",
+              "Toggle — block Coder edits outside plan Allowed Files",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
           },
           {
-            title: `自动卡顿巡检 (autoWatchdog): ${c.autoWatchdog ? "已开启" : "已关闭"}`,
+            title: L(
+              `自动卡顿巡检 (autoWatchdog): ${c.autoWatchdog ? "已开启" : "已关闭"}`,
+              `Auto Watchdog (autoWatchdog): ${c.autoWatchdog ? "ON" : "OFF"}`,
+            ),
             value: "toggle:autoWatchdog",
-            description: "回车切换 — 子会话长时间无响应或等权限时自动唤醒 Architect 检查/恢复",
-            category: "护栏与开关",
+            description: L(
+              "回车切换 — 子会话长时间无响应或等权限时自动唤醒 Architect 检查/恢复",
+              "Toggle — wake Architect to inspect/recover silent or permission-blocked subagents",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
           },
           {
-            title: `自然语言自动识别: ${c.autoTrigger ? "已开启" : "已关闭"}`,
+            title: L(
+              `自然语言自动识别: ${c.autoTrigger ? "已开启" : "已关闭"}`,
+              `Natural-Language Auto-Trigger: ${c.autoTrigger ? "ON" : "OFF"}`,
+            ),
             value: "toggle:autoTrigger",
-            description: "回车切换 — 说「我们先讨论方案」自动切入 A/B 模式",
-            category: "护栏与开关",
+            description: L(
+              "回车切换 — 说「我们先讨论方案」自动切入 A/B 模式",
+              "Toggle — auto-activate A/B mode on planning phrases",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
           },
         ]
 
         if (sessionID && s) {
           options.push(
             {
-              title: "新 Tab 开启下一个 A/B 需求（独立上下文）",
+              title: L(
+                "新 Tab 开启下一个 A/B 需求（独立上下文）",
+                "Open New Tab for Next A/B Task (Fresh Context)",
+              ),
               value: "session:newtab",
-              description: "新建独立 Session 并在新 Tab 自动打开 Architect，不污染当前任务",
-              category: "当前会话控制",
+              description: L(
+                "新建独立 Session 并在新 Tab 自动打开 Architect，不污染当前任务",
+                "Create a fresh Architect session in a new Tab",
+              ),
+              category: L("当前会话控制", "Current Session"),
             },
             {
-              title: `本会话轮次管理 (当前 ${s.roundsUsed}/${s.maxRounds})`,
+              title: L(
+                `本会话轮次管理 (当前 ${s.roundsUsed}/${s.maxRounds})`,
+                `Session Rounds (${s.roundsUsed}/${s.maxRounds})`,
+              ),
               value: "session:rounds",
-              description: "展开：+1 轮 / 设为 1–5 轮 / 重置轮次开启新任务",
-              category: "当前会话控制",
+              description: L(
+                "展开：+3 / +1 轮 / 设为 3–20 轮 / 重置轮次",
+                "Expand: +3 / +1 / set 3–20 / reset rounds",
+              ),
+              category: L("当前会话控制", "Current Session"),
             },
             {
-              title: "查看本会话状态与 Coder 审计",
+              title: L("查看本会话状态与 Coder 审计", "View Session Status & Coder Audit"),
               value: "session:status",
               description: s.planPath
-                ? `Plan: ${s.planPath} · 白名单 ${s.allowedFiles.length} 文件`
-                : "查看计划路径、白名单与最近一次验证/盲审记录",
-              category: "当前会话控制",
+                ? L(
+                    `Plan: ${s.planPath} · 白名单 ${s.allowedFiles.length} 文件`,
+                    `Plan: ${s.planPath} · ${s.allowedFiles.length} allowed files`,
+                  )
+                : L(
+                    "查看计划路径、白名单与最近一次验证/盲审记录",
+                    "Inspect plan path, whitelist, and recent verification/review logs",
+                  ),
+              category: L("当前会话控制", "Current Session"),
             },
             {
-              title: "打开 Subagent 实时监控面板 (/ab-watch)",
+              title: L("打开 Subagent 实时监控面板 (/ab-watch)", "Open Live Subagent Monitor (/ab-watch)"),
               value: "session:watch",
-              description: "在右侧分屏实时查看 Coder/Reviewer 每一步工具调用",
-              category: "当前会话控制",
+              description: L(
+                "在右侧分屏实时查看 Coder/Reviewer 每一步工具调用",
+                "View real-time Coder/Reviewer tool steps in side panel",
+              ),
+              category: L("当前会话控制", "Current Session"),
             },
             {
-              title: "切入当前 Subagent 子会话",
+              title: L("切入当前 Subagent 子会话", "Jump into Active Subagent Session"),
               value: "session:jump",
               description: s.coderSessionID
-                ? `跳转到子会话 ${s.coderSessionID}`
-                : "当前暂无子会话",
-              category: "当前会话控制",
+                ? L(`跳转到子会话 ${s.coderSessionID}`, `Jump to ${s.coderSessionID}`)
+                : L("当前暂无子会话", "No subagent session yet"),
+              category: L("当前会话控制", "Current Session"),
             },
           )
         }
 
         const choice = await context.ui.dialog.select({
-          title: "A/B 模式设置中心 (Esc 退出)",
+          title: L("A/B 模式设置中心 (Esc 退出)", "A/B Mode Control Center (Esc to exit)"),
           options,
         })
         if (!choice) return
+
+        if (choice === "language") {
+          const picked = await context.ui.dialog.select({
+            title: "选择插件语言 / Select Plugin Language",
+            current: curLang,
+            options: [
+              {
+                title: "中文 (zh) — 默认",
+                value: "zh",
+                description: "A/B 界面、守卫提示与 Architect 默认输出使用中文",
+              },
+              {
+                title: "English (en)",
+                value: "en",
+                description: "Use English for A/B UI, guardrails & Architect replies",
+              },
+            ],
+          })
+          if (picked && (picked === "zh" || picked === "en") && picked !== curLang) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              language: picked,
+            })
+            setUiLang(picked)
+            context.ui.toast.show({
+              title: "A/B Config",
+              message:
+                picked === "en" ? "Language switched to English (en)" : "语言已切换为中文 (zh)",
+              variant: "success",
+              duration: 2200,
+            })
+          }
+          continue
+        }
 
         // Handle toggles inline
         if (choice.startsWith("toggle:")) {
@@ -699,17 +836,47 @@ export default Plugin.define({
                   const idleSec = () => Math.max(0, Math.floor((now() - item.lastActivityAt) / 1000))
                   const isShell = () => item.activeTool === "shell" || item.activeTool === "bash"
                   const staleText = () => {
-                    if (item.pendingPermissions > 0) return ` 🔒 等待 ${item.pendingPermissions} 项权限审批`
-                    if (item.watchdogNotified) return ` 🔍 已自动派 Architect 巡检 (${idleSec()}s)`
+                    if (item.pendingPermissions > 0) {
+                      return tr(
+                        ` 🔒 等待 ${item.pendingPermissions} 项权限审批`,
+                        ` 🔒 Waiting on ${item.pendingPermissions} permission(s)`,
+                      )
+                    }
+                    if (item.watchdogNotified) {
+                      return tr(
+                        ` 🔍 已自动派 Architect 巡检 (${idleSec()}s)`,
+                        ` 🔍 Watchdog woke Architect (${idleSec()}s)`,
+                      )
+                    }
                     const s = idleSec()
                     if (isShell()) {
-                      if (s >= 180) return ` ⏱ 长命令运行 ${s}s（将由 Architect 自动巡检）`
-                      if (s >= STALE_WARN_SEC) return ` ⏱ shell 运行中 (${s}s 无新输出)`
-                      return ` · 活跃 ${s}s 前`
+                      if (s >= 180) {
+                        return tr(
+                          ` ⏱ 长命令运行 ${s}s（将由 Architect 自动巡检）`,
+                          ` ⏱ Long shell ${s}s (Architect auto-check)`,
+                        )
+                      }
+                      if (s >= STALE_WARN_SEC) {
+                        return tr(
+                          ` ⏱ shell 运行中 (${s}s 无新输出)`,
+                          ` ⏱ shell running (${s}s quiet)`,
+                        )
+                      }
+                      return tr(` · 活跃 ${s}s 前`, ` · active ${s}s ago`)
                     }
-                    if (s >= STALE_DANGER_SEC) return ` ⚠️ 已 ${s}s 无响应（Watchdog 将自动唤醒 Architect）`
-                    if (s >= STALE_WARN_SEC) return ` ⏳ ${s}s 无新动作（模型长思考中）`
-                    return ` · 活跃 ${s}s 前`
+                    if (s >= STALE_DANGER_SEC) {
+                      return tr(
+                        ` ⚠️ 已 ${s}s 无响应（Watchdog 将自动唤醒 Architect）`,
+                        ` ⚠️ Silent ${s}s (Watchdog waking Architect)`,
+                      )
+                    }
+                    if (s >= STALE_WARN_SEC) {
+                      return tr(
+                        ` ⏳ ${s}s 无新动作（模型长思考中）`,
+                        ` ⏳ ${s}s quiet (model thinking)`,
+                      )
+                    }
+                    return tr(` · 活跃 ${s}s 前`, ` · active ${s}s ago`)
                   }
                   const staleColor = () => {
                     if (item.pendingPermissions > 0) return "#F59E0B"
@@ -726,7 +893,10 @@ export default Plugin.define({
                     <box flexDirection="column">
                       <box flexDirection="row" justifyContent="space-between">
                         <text fg={badge.color}>
-                          {`● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件`}
+                          {tr(
+                            `● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件`,
+                            `● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount} steps · ${item.editedCount} files`,
+                          )}
                         </text>
                         <text fg={staleColor()}>{staleText()}</text>
                       </box>
@@ -747,7 +917,10 @@ export default Plugin.define({
                         )}
                       </For>
                       <text fg={context.theme.text.muted}>
-                        {`  /ab-watch 打开实时日志分屏 ([j] 切入子会话 · [k] 中断)  ·  /ab-config 设置菜单`}
+                        {tr(
+                          `  /ab-watch 打开实时日志分屏 ([j] 切入子会话 · [k] 中断)  ·  /ab-config 设置菜单`,
+                          `  /ab-watch live log panel ([j] jump · [k] interrupt)  ·  /ab-config settings`,
+                        )}
                       </text>
                     </box>
                   )
@@ -766,6 +939,7 @@ export default Plugin.define({
         <Show when={panel.name === PANEL_NAME}>
           <WatchPanel
             panel={panel}
+            lang={uiLang}
             now={now}
             listForRoot={listForRoot}
             ensureSnapshot={ensureSnapshot}
@@ -819,6 +993,7 @@ export default Plugin.define({
 
 function WatchPanel(props: {
   panel: any
+  lang: () => ABLang
   now: () => number
   listForRoot: (rootID: string | undefined) => ABSubagentLiveState[]
   ensureSnapshot: (rootID: string | undefined) => void
@@ -826,6 +1001,7 @@ function WatchPanel(props: {
   onInterrupt: (childID: string) => Promise<void>
 }) {
   const context = usePlugin()
+  const isEn = () => props.lang() === "en"
   createEffect(() => props.ensureSnapshot(props.panel.sessionID))
 
   // Automatically grab keyboard focus when the panel opens so j / k / f / q work immediately!
@@ -888,16 +1064,22 @@ function WatchPanel(props: {
   return (
     <box flexDirection="column" padding={1}>
       <text fg="#7C6AF5">
-        {`══ A/B Subagent 实时监控面板 ${props.panel.focused ? "[已聚焦]" : "[点击面板激活快捷键]"} ══`}
+        {isEn()
+          ? `══ A/B Subagent Live Monitor ${props.panel.focused ? "[Focused]" : "[Click panel to focus]"} ══`
+          : `══ A/B Subagent 实时监控面板 ${props.panel.focused ? "[已聚焦]" : "[点击面板激活快捷键]"} ══`}
       </text>
       <text fg={context.theme.text.muted}>
-        {"快捷键: [j] 切入子会话  [k] 中断卡死子会话  [f] 全屏  [q/Esc] 关闭"}
+        {isEn()
+          ? "Keys: [j] Jump into subagent  [k] Interrupt hung subagent  [f] Fullscreen  [q/Esc] Close"
+          : "快捷键: [j] 切入子会话  [k] 中断卡死子会话  [f] 全屏  [q/Esc] 关闭"}
       </text>
       <Show
         when={items().length > 0}
         fallback={
           <text fg={context.theme.text.muted}>
-            {"\n当前会话暂无 Coder / Reviewer 子会话活动记录。派发任务后将实时刷新每一步工具调用。"}
+            {isEn()
+              ? "\nNo active Coder / Reviewer subagent activity for this session yet."
+              : "\n当前会话暂无 Coder / Reviewer 子会话活动记录。派发任务后将实时刷新每一步工具调用。"}
           </text>
         }
       >

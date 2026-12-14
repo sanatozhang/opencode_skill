@@ -86,6 +86,7 @@ cp ab-mode.example.json ~/.config/opencode/ab-mode.json
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
+| `language` | `"zh"` | 插件界面、提示与 Architect 默认输出语言（`"zh"` 中文 / `"en"` 英文） |
 | `modelA` | `google/gemini-2.5-pro` | Architect 与 Architect Blind Reviewer 模型 |
 | `modelB` | `deepseek/deepseek-chat` | Coder 与 Coder Blind Reviewer 模型 |
 | `defaultRounds` | `3` | 单任务默认最大迭代轮数（1–5） |
@@ -105,6 +106,7 @@ cp focus-recap.example.json ~/.config/opencode/focus-recap.json
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 插件总开关 |
+| `language` | `"zh"` | Recap 总结、主题锚点与界面语言（`"zh"` 中文 / `"en"` 英文） |
 | `recapEnabled` | `true` | 底部执行结果 Recap 开关 |
 | `recapShowByDefault` | `true` | 默认展开底部 Recap 卡片 |
 | `focusEnabled` | `true` | 主题锚点注入（`focus-anchor`）开关 |

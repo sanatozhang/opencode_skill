@@ -48,6 +48,7 @@ export interface FocusRecapSessionState {
 
 export interface FocusRecapConfigPayload {
   enabled: boolean
+  language: "zh" | "en"
   recapEnabled: boolean
   recapShowByDefault: boolean
   focusEnabled: boolean
@@ -154,6 +155,7 @@ const ConfigSchema = {
   type: "object",
   properties: {
     enabled: { type: "boolean" },
+    language: { type: "string", enum: ["zh", "en"] },
     recapEnabled: { type: "boolean" },
     recapShowByDefault: { type: "boolean" },
     focusEnabled: { type: "boolean" },
@@ -165,6 +167,7 @@ const ConfigSchema = {
   },
   required: [
     "enabled",
+    "language",
     "recapEnabled",
     "recapShowByDefault",
     "focusEnabled",
@@ -302,6 +305,7 @@ export const FocusRecapRpc = Rpc.define({
         type: "object",
         properties: {
           enabled: { type: "boolean" },
+          language: { type: "string", enum: ["zh", "en"] },
           recapEnabled: { type: "boolean" },
           recapShowByDefault: { type: "boolean" },
           focusEnabled: { type: "boolean" },

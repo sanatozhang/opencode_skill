@@ -49,6 +49,7 @@ const HELPER_TIMEOUT_MS = 18_000
 
 const DEFAULT_CONFIG: FocusRecapConfigPayload = {
   enabled: true,
+  language: "zh",
   recapEnabled: true,
   recapShowByDefault: true,
   focusEnabled: true,
@@ -104,6 +105,7 @@ function loadConfig(): FocusRecapConfigPayload {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) as Partial<FocusRecapConfigPayload>
     return {
       enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
+      language: raw.language === "en" ? "en" : "zh",
       recapEnabled:
         typeof raw.recapEnabled === "boolean" ? raw.recapEnabled : DEFAULT_CONFIG.recapEnabled,
       recapShowByDefault:
@@ -367,8 +369,8 @@ function extractMessageText(msg: any): string {
   return chunks.join("\n").trim()
 }
 
-function heuristicHeadline(text: string): string {
-  if (!text) return "执行已完成"
+function heuristicHeadline(text: string, lang: "zh" | "en"): string {
+  if (!text) return lang === "en" ? "Execution completed" : "执行已完成"
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.replace(/^#+\s*/, "").replace(/^\*\*|\*\*$/g, "").replace(/^[-*•]\s*/, "").trim())
@@ -752,9 +754,7 @@ export default Plugin.define({
           ? await buildConversationSnippet(rootSessionID)
           : ""
 
-        const preferZh = detectChinesePreference(
-          `${trimmed} ${meta.title} ${latestRecap?.summary ?? ""} ${recentTranscript}`,
-        )
+        const preferZh = config.language !== "en"
 
         const prevBlock = stored.anchor
           ? JSON.stringify({
@@ -874,7 +874,7 @@ export default Plugin.define({
       turn.driftChecksDone += 1
 
       try {
-        const preferZh = detectChinesePreference(anchor.topic + " " + turn.userPrompt)
+        const preferZh = config.language !== "en"
         const editedList = Array.from(turn.editedFiles).slice(0, 12)
         const prompt = [
           "You are a strict, low-false-positive Drift Guard for a coding agent.",
@@ -1078,24 +1078,36 @@ export default Plugin.define({
         )
 
         // Stage 1: Emit immediate hard-telemetry recap (0ms perceived delay)
+        const isEn = config.language === "en"
         const preliminaryChangesParts: string[] = []
         if (editedFiles.length > 0) {
           preliminaryChangesParts.push(
-            `改动 ${editedFiles.length} 文件: ${editedFiles.slice(0, 3).join(", ")}${
-              editedFiles.length > 3 ? "…" : ""
-            }`,
+            isEn
+              ? `Edited ${editedFiles.length} file(s): ${editedFiles.slice(0, 3).join(", ")}${
+                  editedFiles.length > 3 ? "…" : ""
+                }`
+              : `改动 ${editedFiles.length} 文件: ${editedFiles.slice(0, 3).join(", ")}${
+                  editedFiles.length > 3 ? "…" : ""
+                }`,
           )
         }
-        if (verifyStatus === "passed") preliminaryChangesParts.push("验证通过 ✓")
-        else if (verifyStatus === "failed") preliminaryChangesParts.push("验证存在失败 ✗")
-        if (subagents.length > 0) preliminaryChangesParts.push(`子代理: ${subagents.join(", ")}`)
+        if (verifyStatus === "passed") {
+          preliminaryChangesParts.push(isEn ? "Verify passed ✓" : "验证通过 ✓")
+        } else if (verifyStatus === "failed") {
+          preliminaryChangesParts.push(isEn ? "Verify failed ✗" : "验证存在失败 ✗")
+        }
+        if (subagents.length > 0) {
+          preliminaryChangesParts.push(
+            isEn ? `Subagents: ${subagents.join(", ")}` : `子代理: ${subagents.join(", ")}`,
+          )
+        }
 
         const entry: RecapEntryPayload = {
           id: assistantID,
           completedAt,
           durationMs,
           outcome,
-          summary: heuristicHeadline(assistantText),
+          summary: heuristicHeadline(assistantText, config.language),
           changes: preliminaryChangesParts.join(" · "),
           nextStep: "",
           waitingForUser: heuristicWaitingForUser(assistantText),
@@ -1121,7 +1133,7 @@ export default Plugin.define({
         await emitState(rootSessionID)
 
         // Stage 2: Out-of-band concise AI summary (~1s, zero main-session pollution)
-        const preferZh = detectChinesePreference(userText + " " + assistantText)
+        const preferZh = config.language !== "en"
         const recapPrompt = [
           "Summarize the latest completed coding-assistant turn into a super concise bottom-bar Recap.",
           `Focus Anchor Topic: ${stored.anchor?.topic ?? "(none)"}`,
@@ -1296,6 +1308,7 @@ export default Plugin.define({
       updateConfig: async (input) => {
         config = {
           enabled: input.enabled ?? config.enabled,
+          language: input.language === "en" ? "en" : input.language === "zh" ? "zh" : config.language,
           recapEnabled: input.recapEnabled ?? config.recapEnabled,
           recapShowByDefault: input.recapShowByDefault ?? config.recapShowByDefault,
           focusEnabled: input.focusEnabled ?? config.focusEnabled,

@@ -49,8 +49,10 @@ const PLAN_DIR = path.join(os.homedir(), ".opencode", "plan")
 
 type ReviewMode = "hybrid" | "stateful" | "fresh"
 type PlanApprovalMode = "auto" | "first-only" | "confirm"
+type ABLanguage = "zh" | "en"
 
 const DEFAULT_CONFIG: ABConfig = {
+  language: "zh",
   modelA: "google/gemini-2.5-pro",
   modelB: "deepseek/deepseek-chat",
   defaultRounds: 3,
@@ -63,6 +65,7 @@ const DEFAULT_CONFIG: ABConfig = {
 }
 
 interface ABConfig {
+  language: ABLanguage
   modelA: string
   modelB: string
   defaultRounds: number
@@ -228,9 +231,11 @@ function normalizeConfig(raw: unknown): ABConfig {
       : DEFAULT_CONFIG.freshCoderReview
   const autoWatchdog =
     typeof obj.autoWatchdog === "boolean" ? obj.autoWatchdog : DEFAULT_CONFIG.autoWatchdog
+  const language: ABLanguage = obj.language === "en" ? "en" : "zh"
   const reviewMode = parseReviewMode(obj.reviewMode) ?? DEFAULT_CONFIG.reviewMode
   const planApproval = parsePlanApproval(obj.planApproval) ?? DEFAULT_CONFIG.planApproval
   return {
+    language,
     modelA,
     modelB,
     defaultRounds,
@@ -563,7 +568,13 @@ function buildArchitectInstructions(config: ABConfig): { selected: string; unsel
     ? `Remind it to complete BOTH Stage A (build/test + diff + self-reflection on bugs & improvements) AND Stage B (fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind review) before handing back.`
     : `Fresh \`${CODER_REVIEW_AGENT_ID}\` is currently disabled in config; it must still complete full Stage A (build/test + diff + self-reflection).`
 
-  const selected = `You are in A/B Dual-Model Architect mode (Model A: ${config.modelA}, delegated Coder Model B: ${config.modelB}, reviewMode: ${config.reviewMode}, planApproval: ${config.planApproval}).
+  const langDirective =
+    config.language === "en"
+      ? "Write user-facing replies, plans, and review summaries in English by default."
+      : "默认使用中文撰写面向用户的回复、方案摘要与 Review 结论（代码、路径与命令按仓库约定）。"
+
+  const selected = `You are in A/B Dual-Model Architect mode (Model A: ${config.modelA}, delegated Coder Model B: ${config.modelB}, reviewMode: ${config.reviewMode}, planApproval: ${config.planApproval}, language: ${config.language}).
+${langDirective}
 
 Your role is STRICTLY brainstorming, technical design, planning, and code review. You MUST NOT directly edit project source files (your edit permission is restricted to plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this restriction with shell redirections, sed -i, python file writes, or patches to source code — all source code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent.
 
@@ -937,6 +948,9 @@ export default Plugin.define({
       updateConfig: async (input) => {
         const raw = (input ?? {}) as Partial<ABConfig> & { sessionID?: string }
         const next: ABConfig = { ...config }
+        if (raw.language === "zh" || raw.language === "en") {
+          next.language = raw.language
+        }
         if (typeof raw.modelA === "string" && parseModelRef(raw.modelA)) {
           next.modelA = raw.modelA.trim()
         }
@@ -1827,7 +1841,10 @@ export default Plugin.define({
           // check exact `roundsUsed >= maxRounds` (NO off-by-one `inFlight` self-counting!).
           if (!isSameWave(state, waveKey, now) && state.roundsUsed >= state.maxRounds) {
             event.effect = "deny"
-            event.message = `[ab-mode] 已达到当前自动迭代轮数上限（${state.roundsUsed}/${state.maxRounds}）。请先向用户汇报当前改动、测试状态与剩余阻塞问题。请告知用户：无需离开 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续派发 ${CODER_AGENT_ID}（也可打开 \`/ab-config\` 调整轮数，上限 ${HARD_MAX_ROUNDS} 轮）。`
+            event.message =
+              config.language === "en"
+                ? `[ab-mode] Reached current autonomous round cap (${state.roundsUsed}/${state.maxRounds}). Report progress, test status, and remaining blockers to the user. Tell the user they do NOT need to leave A/B mode — replying "continue" or "add N rounds" automatically expands the budget to keep dispatching ${CODER_AGENT_ID} (or adjust in /ab-config, up to ${HARD_MAX_ROUNDS} rounds).`
+                : `[ab-mode] 已达到当前自动迭代轮数上限（${state.roundsUsed}/${state.maxRounds}）。请先向用户汇报当前改动、测试状态与剩余阻塞问题。请告知用户：无需离开 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续派发 ${CODER_AGENT_ID}（也可打开 \`/ab-config\` 调整轮数，上限 ${HARD_MAX_ROUNDS} 轮）。`
           }
           return
         }
@@ -1868,11 +1885,18 @@ export default Plugin.define({
             if (conflicts.length > 0) {
               const pretty = conflicts.map((f) => displayPath(canonicalPath(f, workdir), workdir))
               event.effect = "deny"
-              event.message = `[ab-mode PARALLEL CONFLICT GUARD] 拒绝并发覆写文件：${pretty.join(
-                ", ",
-              )}。同波次另一个仍在运行的并发 Coder（${siblingID}${
-                siblingLive.taskLabel ? ` · ${siblingLive.taskLabel}` : ""
-              }）已修改该文件。为防止相互覆盖，请勿触碰该文件，并在返回结果的 Blockers 中说明需要 Architect 协调合并。`
+              event.message =
+                config.language === "en"
+                  ? `[ab-mode PARALLEL CONFLICT GUARD] Blocked concurrent edit on: ${pretty.join(
+                      ", ",
+                    )}. Another running sibling Coder (${siblingID}${
+                      siblingLive.taskLabel ? ` · ${siblingLive.taskLabel}` : ""
+                    }) in this wave has already modified it. Do NOT overwrite it; report it under Blockers for Architect to coordinate.`
+                  : `[ab-mode PARALLEL CONFLICT GUARD] 拒绝并发覆写文件：${pretty.join(
+                      ", ",
+                    )}。同波次另一个仍在运行的并发 Coder（${siblingID}${
+                      siblingLive.taskLabel ? ` · ${siblingLive.taskLabel}` : ""
+                    }）已修改该文件。为防止相互覆盖，请勿触碰该文件，并在返回结果的 Blockers 中说明需要 Architect 协调合并。`
               void upsertLiveActivity(event.sessionID, {
                 event: {
                   time: Date.now(),

@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "language": "zh",
   "recapEnabled": true,
   "recapShowByDefault": true,
   "focusEnabled": true,

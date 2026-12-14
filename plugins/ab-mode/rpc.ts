@@ -28,6 +28,7 @@ export interface ABSubagentLiveState {
 }
 
 export interface ABConfigPayload {
+  language: "zh" | "en"
   modelA: string
   modelB: string
   defaultRounds: number
@@ -110,6 +111,7 @@ const SubagentLiveStateSchema = {
 const ConfigSchema = {
   type: "object",
   properties: {
+    language: { type: "string", enum: ["zh", "en"] },
     modelA: { type: "string" },
     modelB: { type: "string" },
     defaultRounds: { type: "number" },
@@ -121,6 +123,7 @@ const ConfigSchema = {
     planApproval: { type: "string", enum: ["auto", "first-only", "confirm"] },
   },
   required: [
+    "language",
     "modelA",
     "modelB",
     "defaultRounds",
@@ -202,6 +205,7 @@ export const ABModeRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+          language: { type: "string", enum: ["zh", "en"] },
           modelA: { type: "string" },
           modelB: { type: "string" },
           defaultRounds: { type: "number" },
