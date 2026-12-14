@@ -11,9 +11,10 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
 
 ### 核心特性
 
-- **双模型分工 + 方案双盲审（6 Agent 架构）**
-  - `architect`（主 Agent，Model A）：**支持双轨任务** — ① 需求头脑风暴、架构设计与执行计划；② **问题排查、根因分析与修复方案**。同时负责拆模块派发、验收与**独立重验**（当 Model B 修复或验证结果不可靠时，由 Model A 亲自/盲审重跑只读验证并打回返工）
-  - `plan-review-arch`（子 Agent，默认 Model A，配置 Model C 后自动切换 Model C，零上下文只读盲审）：在人工审批前核查方案与仓库真实代码一致性、捕获架构盲区并执行**反向防跑偏检查**（禁止顺手重构、扩展范围或 nitpick）
+- **Model A 角色分离（专属 Prompt）+ 方案双盲审**
+  - `architect`（主 Agent，Model A — **需求规划专属 Prompt**）：头脑风暴、架构权衡、编写结构化执行计划、拆模块派发与验收
+  - `investigator`（主 Agent，Model A — **崩溃/Bug 根因排查专属 Prompt**）：只读取证、多假说排除、根因置信度标注（`Confirmed` / `High` / `Hypothesis`）、必要时先派 Model B 写最小复现探针、输出外科手术式最小修复方案，并对 Model B 的修复结果执行**怀疑式独立重验**（不盲信自测结论，验证不可靠立即打回）
+  - `plan-review-arch`（子 Agent，默认 Model A，配置 Model C 后自动切为 Model C，零上下文只读盲审）：支持**设计方案审查**与**根因证伪模式**（逐帧核对堆栈/日志、挑战替代假说、拦截治标不治本的补丁），并强制执行防跑偏约束
   - `plan-review-impl`（子 Agent，Model B 零上下文只读盲审）：以实际执行者视角预检 `Allowed Files` 完整性、接口契约清晰度与测试可执行性，避免 Coder 编码时卡壳
   - `coder`（子 Agent，Model B）：全能力编码与 Bug 修复执行，支持大 Plan 按互斥文件归属**多 Coder 并发**（同波次只计 1 轮），交付前完成复现/回归验证 + diff 检查 + 自我反思
   - `coder-review`（子 Agent，Model B 零上下文盲审）：只读独立复查改动与计划一致性
@@ -33,7 +34,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   ```
   （未配置时插件会自动优雅降级为 Coder 本地 `git diff` 自检，不反复报错）
 - **极简命令面（3 个命令）**
-  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--new`/`-n` 新 Tab 开启下一个需求、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动触发
+  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）
   - `/ab-watch`：开关实时子 Agent 日志分屏（快捷键 `j` 跳入、`k` 中断、`f` 全屏、`q` 关闭）
 
