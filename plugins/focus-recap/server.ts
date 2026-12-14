@@ -10,6 +10,13 @@ import {
   type FocusRecapSessionState,
   type RecapEntryPayload,
 } from "./rpc.js"
+import {
+  decideAnchorUpdate,
+  parseModelRef,
+  readSmallModelFromConfigs,
+  strongerOutcome,
+  type RecapOutcome,
+} from "./lib.js"
 
 /**
  * Focus & Recap Plugin for OpenCode V2 (Server part)
@@ -79,8 +86,15 @@ interface TurnTracker {
   subagentCounts: Map<string, number>
   recentActions: string[]
   drift: DriftStatePayload
-  pendingCorrection: string | null
+  /** Drift correction to append to the next tool result of `targetSessionID` (or the root). */
+  pendingCorrection: { targetSessionID: string; text: string } | null
   driftCheckInFlight: boolean
+  /**
+   * Set when the root session went idle. The next tool activity (e.g. the root being woken by a
+   * subagent's <background-result>, which does NOT pass through the `prompt` hook) starts a fresh
+   * tracker, so per-turn drift-check budgets, durations and step counts never leak across turns.
+   */
+  closed: boolean
 }
 
 interface SessionMeta {
@@ -98,6 +112,18 @@ const TRIVIAL_PROMPT_RE =
 
 const VERIFY_CMD_RE =
   /\b(pytest|unittest|jest|vitest|mocha|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|cargo\s+test|go\s+test|swift\s+test|gradle\w*\s+.*test|mvn\s+test|tsc\b|eslint\b|ruff\b|mypy\b|flake8\b|lint-imports|npm\s+run\s+(?:build|lint|typecheck|check|test)|pnpm\s+(?:build|lint|typecheck|test)|cargo\s+(?:check|clippy|build)|go\s+(?:build|vet)|xcodebuild|assert\b|curl\b.*health|launchctl\s+list)\b/i
+
+/** Verify tools only count at the START of a simple command (not `cat jest.config.js` / `grep pytest`). */
+function isVerifyShellCommand(cmd: string): boolean {
+  const unquoted = cmd.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""')
+  return unquoted.split(/\|\||&&|[;|&\n]/).some((seg) => {
+    const s = seg
+      .trim()
+      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
+      .replace(/^(?:(?:sudo|time|env|npx|bunx|pnpx|uvx|uv\s+run|poetry\s+run|python[0-9.]*\s+-m)\s+)+/, "")
+    return s.length > 0 && s.search(VERIFY_CMD_RE) === 0
+  })
+}
 
 function loadConfig(): FocusRecapConfigPayload {
   try {
@@ -143,17 +169,6 @@ function saveConfig(cfg: FocusRecapConfigPayload): void {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n", "utf8")
   } catch {
     // Non-fatal.
-  }
-}
-
-function parseModelRef(spec: string): { providerID: string; id: string } | undefined {
-  const trimmed = spec.trim()
-  if (!trimmed) return undefined
-  const idx = trimmed.indexOf("/")
-  if (idx <= 0 || idx === trimmed.length - 1) return undefined
-  return {
-    providerID: trimmed.slice(0, idx),
-    id: trimmed.slice(idx + 1),
   }
 }
 
@@ -268,6 +283,13 @@ function toRelPath(rawPath: string, workdir: string): string {
 }
 
 function extractSessionIDFromResult(result: any): string | undefined {
+  for (const candidate of [
+    result?.metadata?.sessionID,
+    result?.sessionID,
+    result?.output?.sessionID,
+  ]) {
+    if (typeof candidate === "string" && /^ses[_-]?[A-Za-z0-9_-]{6,}$/.test(candidate)) return candidate
+  }
   const text =
     typeof result === "string"
       ? result
@@ -414,6 +436,7 @@ function createTurnTracker(userPrompt: string): TurnTracker {
     drift: createEmptyDrift(),
     pendingCorrection: null,
     driftCheckInFlight: false,
+    closed: false,
   }
 }
 
@@ -476,6 +499,31 @@ export default Plugin.define({
     const syncedAnchorHashBySession = new Map<string, string>()
     const recapInFlight = new Set<string>()
     const anchorInFlight = new Set<string>()
+    /** Anchor fingerprint last delivered to each child session via its subagent prompt. */
+    const childAnchorHash = new Map<string, string>()
+    /** Root sessions whose stale anchor entry was already removed while the plugin is disabled. */
+    const disabledCleanupDone = new Set<string>()
+    /** Debounced terminal events per root: idle + execution.* may both fire for one execution. */
+    const pendingRecap = new Map<
+      string,
+      { timer: ReturnType<typeof setTimeout>; outcome: RecapOutcome; turn: TurnTracker | undefined }
+    >()
+    const RECAP_DEBOUNCE_MS = 400
+    /** When each root's last turn segment was closed (to recognize late duplicate terminal events). */
+    const lastCloseAt = new Map<string, number>()
+    const LATE_TERMINAL_EVENT_WINDOW_MS = 2_000
+    /** Anchor fingerprint actually appended to a given subagent tool input (read back in execute.after). */
+    const sentAnchorByInput = new WeakMap<object, string>()
+    /**
+     * Subagents that must always start with fresh context (ab-mode blind reviewers): another plugin may
+     * strip a mistakenly passed `sessionID`, so never skip their anchor block based on a resumed child.
+     */
+    const FRESH_CONTEXT_SUBAGENTS = new Set([
+      "plan-review-arch",
+      "plan-review-impl",
+      "architect-review",
+      "coder-review",
+    ])
 
     const storageKey = (rootSessionID: string) => `focus-recap:session:${rootSessionID}`
 
@@ -587,11 +635,27 @@ export default Plugin.define({
       }
     }
 
+    let smallModelCache: { at: number; ref: { providerID: string; id: string } | undefined } | null = null
     const resolveHelperModel = async (
       sessionID: string,
     ): Promise<{ providerID: string; id: string } | undefined> => {
+      // 1. Explicit plugin config
       const configured = parseModelRef(config.helperModel)
       if (configured) return configured
+      // 2. OpenCode's `small_model` (project opencode.json first, then global): recap / anchor / drift
+      //    calls are tiny classification tasks and must never silently run on the expensive main model.
+      if (!smallModelCache || Date.now() - smallModelCache.at > 60_000) {
+        smallModelCache = {
+          at: Date.now(),
+          ref: readSmallModelFromConfigs([
+            path.join(localDir, "opencode.json"),
+            path.join(localDir, ".opencode", "opencode.json"),
+            path.join(CONFIG_DIR, "opencode.json"),
+          ]),
+        }
+      }
+      if (smallModelCache.ref) return smallModelCache.ref
+      // 3. Host default model, then the session's own model
       try {
         const def = await ctx.model.default()
         const d = ((def as any)?.data ?? def) as any
@@ -667,6 +731,24 @@ export default Plugin.define({
       }
     }
 
+    /**
+     * KV-cache-aware root anchor sync: the anchor instruction entry is only (re)written at turn
+     * boundaries (prompt admission / root idle), never in the middle of a running tool loop.
+     * Mid-turn anchor changes are still enforced immediately via the Drift Guard (which reads storage).
+     */
+    const syncRootAnchorAtBoundary = async (rootSessionID: string): Promise<void> => {
+      if (runningRoots.has(rootSessionID)) return
+      const stored = await getStored(rootSessionID)
+      await syncAnchorToSession(rootSessionID, stored.anchor, false)
+    }
+
+    const removeAnchorEntriesEverywhere = async (): Promise<void> => {
+      for (const [sid, hash] of Array.from(syncedAnchorHashBySession.entries())) {
+        if (hash) await syncAnchorToSession(sid, null, false)
+      }
+      childAnchorHash.clear()
+    }
+
     const buildSessionState = async (rootSessionID: string): Promise<FocusRecapSessionState> => {
       const stored = await getStored(rootSessionID)
       const turn = activeTurns.get(rootSessionID)
@@ -740,10 +822,7 @@ export default Plugin.define({
       }
 
       const stored = await getStored(rootSessionID)
-      if (!forceRefresh && stored.anchor?.locked) {
-        await syncAnchorToSession(rootSessionID, stored.anchor, false)
-        return
-      }
+      if (!forceRefresh && stored.anchor?.locked) return
 
       anchorInFlight.add(rootSessionID)
       try {
@@ -761,6 +840,7 @@ export default Plugin.define({
               topic: stored.anchor.topic,
               constraints: stored.anchor.constraints,
               outOfScope: stored.anchor.outOfScope,
+              source: stored.anchor.source,
             })
           : "null"
 
@@ -777,22 +857,27 @@ export default Plugin.define({
           "CRITICAL Rules:",
           "1. Ground `topic` in the CONCRETE subject (specific plugin, repo, service, bug, PR, or feature) from the context above.",
           '2. NEVER output vague meta-topics like "评估现有方案做得更好", "继续修复代码问题", "处理这个问题", or "review and improve". Always name the actual subject!',
-          "3. If the latest message is a follow-up (e.g. '做得更好', '继续', '按方案A做'), KEEP the concrete subject from Previous Focus Anchor / Latest Recap / Recent Conversation and refine constraints.",
-          "4. Only replace the subject if the user explicitly pivots to a brand-new unrelated task.",
+          forceRefresh || !stored.anchor
+            ? "3. Produce a fresh anchor from the context."
+            : '3. STABILITY FIRST: if the Previous Focus Anchor still covers the latest message (follow-ups like "做得更好", "继续", "按方案A做", answers to questions, small refinements), return exactly {"keep":true}. Do NOT re-word an anchor that is still correct.',
+          '4. Only return a new anchor when the user explicitly pivots to a different subject ("pivot": true) or adds a material NEW constraint / out-of-scope item ("pivot": false). If Previous source is "plan", only a real pivot to an unrelated task may replace it.',
           `5. Write values in ${preferZh ? "concise Chinese" : "concise English"}.`,
-          "6. Return STRICT JSON only (no markdown prose):",
-          '{"topic":"<=56 chars concrete goal naming the actual target","constraints":["0-4 short concrete rules"],"outOfScope":["0-3 explicit do-not-do items"]}',
+          "6. Return STRICT JSON only (no markdown prose), either:",
+          '{"keep":true}',
+          "or",
+          '{"pivot":false,"topic":"<=56 chars concrete goal naming the actual target","constraints":["0-4 short concrete rules"],"outOfScope":["0-3 explicit do-not-do items"]}',
         ].filter(Boolean)
 
         const raw = await generateHelperText(rootSessionID, promptParts.join("\n"))
         const parsed = raw ? extractJsonObject(raw) : null
 
         let nextAnchor: FocusAnchorPayload | null = null
-        if (parsed && typeof parsed.topic === "string" && parsed.topic.trim()) {
+        const decision = decideAnchorUpdate(stored.anchor, parsed, forceRefresh)
+        if (decision.action === "replace") {
           nextAnchor = {
-            topic: cleanSingleLine(parsed.topic, 72),
-            constraints: normalizeStringArray(parsed.constraints, 4, 80),
-            outOfScope: normalizeStringArray(parsed.outOfScope, 3, 80),
+            topic: cleanSingleLine(String(decision.topic), 72),
+            constraints: normalizeStringArray(decision.constraints, 4, 80),
+            outOfScope: normalizeStringArray(decision.outOfScope, 3, 80),
             locked: false,
             source: "auto",
             updatedAt: Date.now(),
@@ -812,16 +897,12 @@ export default Plugin.define({
 
         const freshStored = await getStored(rootSessionID)
         if (!forceRefresh && freshStored.anchor?.locked) return
-
-        const changed = anchorFingerprint(freshStored.anchor) !== anchorFingerprint(nextAnchor)
-        if (!changed) {
-          await syncAnchorToSession(rootSessionID, freshStored.anchor, false)
-          return
-        }
+        if (anchorFingerprint(freshStored.anchor) === anchorFingerprint(nextAnchor)) return
 
         freshStored.anchor = nextAnchor
         await saveStored(rootSessionID, freshStored)
-        await syncAnchorToSession(rootSessionID, nextAnchor, false)
+        // Entry rewrite is deferred to the next turn boundary if a turn is running.
+        await syncRootAnchorAtBoundary(rootSessionID)
         await emitState(rootSessionID)
       } finally {
         anchorInFlight.delete(rootSessionID)
@@ -850,7 +931,7 @@ export default Plugin.define({
 
       stored.anchor = nextAnchor
       await saveStored(rootSessionID, stored)
-      await syncAnchorToSession(rootSessionID, nextAnchor, false)
+      await syncRootAnchorAtBoundary(rootSessionID)
       await emitState(rootSessionID)
     }
 
@@ -919,11 +1000,14 @@ export default Plugin.define({
         ) {
           const nudge =
             correction || `Stop unrelated work and refocus strictly on: ${anchor.topic}`
-          turn.pendingCorrection = `[focus-recap DRIFT GUARD · ${st.toUpperCase()}] ${
-            reason ? `${reason}. ` : ""
-          }${nudge} (Focus Topic: ${anchor.topic})`
-          if (actingSessionID !== rootSessionID) {
-            await syncAnchorToSession(actingSessionID, anchor, true)
+          // Routed to the session whose activity triggered the check (or the root orchestrator) —
+          // never to an unrelated parallel sibling. Delivered by APPENDING to a tool result only,
+          // so no instruction entry / system prefix changes (KV cache safe).
+          turn.pendingCorrection = {
+            targetSessionID: actingSessionID,
+            text: `[focus-recap DRIFT GUARD · ${st.toUpperCase()}] ${
+              reason ? `${reason}. ` : ""
+            }${nudge} (Focus Topic: ${anchor.topic})`,
           }
         }
 
@@ -937,6 +1021,7 @@ export default Plugin.define({
       rootSessionID: string,
       outcome: "succeeded" | "failed" | "interrupted",
       force = false,
+      turnOverride?: TurnTracker,
     ): Promise<void> => {
       if (!config.enabled || !config.recapEnabled) return
       if (recapInFlight.has(rootSessionID)) return
@@ -944,7 +1029,7 @@ export default Plugin.define({
 
       try {
         const stored = await getStored(rootSessionID)
-        const turn = activeTurns.get(rootSessionID)
+        const turn = turnOverride ?? activeTurns.get(rootSessionID)
 
         let msgs: any[] = []
         try {
@@ -1224,7 +1309,7 @@ export default Plugin.define({
         }
         stored.anchor = nextAnchor
         await saveStored(rootID, stored)
-        await syncAnchorToSession(rootID, nextAnchor, false)
+        await syncRootAnchorAtBoundary(rootID)
         const state = await emitState(rootID)
         return { state }
       },
@@ -1262,7 +1347,7 @@ export default Plugin.define({
         }
         stored.anchor = nextAnchor
         await saveStored(rootID, stored)
-        await syncAnchorToSession(rootID, nextAnchor, false)
+        await syncRootAnchorAtBoundary(rootID)
         const state = await emitState(rootID)
         return { state }
       },
@@ -1284,12 +1369,11 @@ export default Plugin.define({
             updatedAt: Date.now(),
           }
           await saveStored(rootID, stored)
-          await syncAnchorToSession(rootID, stored.anchor, false)
         } else {
           stored.anchor = null
           await saveStored(rootID, stored)
-          await syncAnchorToSession(rootID, null, false)
         }
+        await syncRootAnchorAtBoundary(rootID)
         const turn = activeTurns.get(rootID)
         if (turn) {
           turn.drift = createEmptyDrift()
@@ -1323,6 +1407,13 @@ export default Plugin.define({
             typeof input.helperModel === "string" ? input.helperModel.trim() : config.helperModel,
         }
         saveConfig(config)
+        if (!config.enabled || !config.focusEnabled) {
+          // Turning the plugin (or the anchor) off must also retract anchors already injected into
+          // sessions — previously the early `!config.enabled` returns left them active forever.
+          await removeAnchorEntriesEverywhere()
+        } else {
+          disabledCleanupDone.clear()
+        }
         if (rpcReg) {
           void rpcReg.events.emit("configUpdated", { ...config }).catch(() => {})
         }
@@ -1330,26 +1421,39 @@ export default Plugin.define({
       },
     })
 
-    // 2. Hook user prompt admission: start TurnTracker & asynchronously update Focus Anchor
+    // 2. Hook user prompt admission: start TurnTracker, sync anchor at this turn boundary, and
+    //    asynchronously refresh the Focus Anchor (applied at the NEXT boundary, never mid-turn).
     await ctx.session.hook("prompt", async (event: any) => {
       try {
-        if (!config.enabled) return
         const sessionID: string | undefined = event?.sessionID
         if (!sessionID) return
+        if (!config.enabled) {
+          // Retract an anchor left over from before the plugin was disabled (once per session).
+          if (!disabledCleanupDone.has(sessionID)) {
+            disabledCleanupDone.add(sessionID)
+            try {
+              await ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_ENTRY_KEY })
+            } catch {
+              // Entry may not exist.
+            }
+            syncedAnchorHashBySession.delete(sessionID)
+          }
+          return
+        }
         const meta = await resolveSessionMeta(sessionID)
         if (meta.parentID || !isOwnedByThisLocation(meta)) return
 
         const text = typeof event?.prompt?.text === "string" ? event.prompt.text : ""
         activeTurns.set(sessionID, createTurnTracker(text))
-        runningRoots.add(sessionID)
 
+        // Turn boundary: apply any anchor change produced since the last turn BEFORE the model runs.
+        // (`syncAnchorToSession` is fingerprint-gated, so an unchanged anchor writes nothing.)
         const stored = await getStored(sessionID)
-        if (stored.anchor) {
-          void syncAnchorToSession(sessionID, stored.anchor, false)
-        }
+        await syncAnchorToSession(sessionID, stored.anchor, false)
+        runningRoots.add(sessionID)
         void emitState(sessionID)
 
-        // Fire-and-forget background context-aware Focus Anchor extraction (zero added latency!)
+        // Fire-and-forget background context-aware Focus Anchor refresh (zero added latency).
         void updateFocusAnchorFromPrompt(sessionID, text, false)
       } catch {
         // Never block prompt admission.
@@ -1381,7 +1485,10 @@ export default Plugin.define({
       }
     })
 
-    // 4. Before tool execution: propagate Focus Anchor into ALL subagents (incl. ab-mode Coder/Reviewer!)
+    // 4. Before tool execution: propagate the Focus Anchor into subagents (incl. ab-mode Coder/Reviewers)
+    //    through the subagent PROMPT only. Children never get an instruction entry written while they
+    //    run (that would invalidate their prompt cache mid-flight); a resumed child only receives the
+    //    anchor again if it changed since the last time it was delivered to that child.
     await ctx.tool.hook("execute.before", async (event: any) => {
       try {
         if (!config.enabled || !config.focusEnabled || !config.propagateToSubagents) return
@@ -1392,30 +1499,30 @@ export default Plugin.define({
         const meta = await resolveSessionMeta(sessionID)
         if (!isOwnedByThisLocation(meta)) return
 
-        const rootID = meta.rootSessionID
-        const stored = await getStored(rootID)
+        const stored = await getStored(meta.rootSessionID)
         if (!stored.anchor) return
 
         const input = event?.input
-        if (!input || typeof input !== "object") return
+        if (!input || typeof input !== "object" || typeof input.prompt !== "string") return
+        if (input.prompt.includes("<focus-anchor>")) return
 
-        if (typeof input.sessionID === "string" && input.sessionID) {
-          void syncAnchorToSession(input.sessionID, stored.anchor, true)
-          return
+        const fp = anchorFingerprint(stored.anchor)
+        const resumedID =
+          typeof input.sessionID === "string" && input.sessionID && !FRESH_CONTEXT_SUBAGENTS.has(String(input.agent ?? ""))
+            ? input.sessionID
+            : undefined
+        if (resumedID) {
+          if (childAnchorHash.get(resumedID) === fp) return
+          childAnchorHash.set(resumedID, fp)
         }
-
-        // Fresh subagent spawn (Coder Round 1, Coder Reviewer, Architect Reviewer, Explore, General):
-        // Append compact `<focus-anchor>` constraint block so Step 1 is immediately bound by the topic!
-        if (typeof input.prompt === "string" && !input.prompt.includes("<focus-anchor>")) {
-          const anchorBlock = `\n\n<focus-anchor>\n${renderAnchorInstruction(stored.anchor, true)}\n</focus-anchor>`
-          input.prompt = `${input.prompt}${anchorBlock}`
-        }
+        input.prompt = `${input.prompt}\n\n<focus-anchor>\n${renderAnchorInstruction(stored.anchor, true)}\n</focus-anchor>`
+        sentAnchorByInput.set(input, fp)
       } catch {
         // Never block subagent dispatch.
       }
     })
 
-    // 5. After tool execution: track telemetry (root + subagents), sync plan/child anchor, run Drift Guard
+    // 5. After tool execution: track telemetry (root + subagents), sync plan anchor, run Drift Guard
     await ctx.tool.hook("execute.after", async (event: any) => {
       try {
         if (!config.enabled) return
@@ -1430,8 +1537,10 @@ export default Plugin.define({
         const workdir = ctx.location.directory
 
         let turn = activeTurns.get(rootID)
-        if (!turn) {
-          turn = createTurnTracker("")
+        if (!turn || turn.closed) {
+          // New activity after the root went idle (subagent work, or the root woken by a
+          // <background-result>): start a fresh segment that inherits the last user request.
+          turn = createTurnTracker(turn?.userPrompt ?? "")
           activeTurns.set(rootID, turn)
         }
         runningRoots.add(rootID)
@@ -1449,11 +1558,19 @@ export default Plugin.define({
               agent: subAgent,
               fetchedAt: Date.now(),
             })
-            if (config.focusEnabled && config.propagateToSubagents) {
+            // Remember which anchor this (fresh) child was spawned with, so a later resume
+            // does not repeat an unchanged anchor block.
+            const sentFp =
+              event?.input && typeof event.input === "object" ? sentAnchorByInput.get(event.input) : undefined
+            if (sentFp) {
+              childAnchorHash.set(childID, sentFp)
+            } else if (
+              typeof event?.input?.prompt === "string" &&
+              event.input.prompt.includes("<focus-anchor>") &&
+              !childAnchorHash.has(childID)
+            ) {
               const stored = await getStored(rootID)
-              if (stored.anchor) {
-                void syncAnchorToSession(childID, stored.anchor, true)
-              }
+              if (stored.anchor) childAnchorHash.set(childID, anchorFingerprint(stored.anchor))
             }
           }
         }
@@ -1476,22 +1593,28 @@ export default Plugin.define({
           lowerTool === "patch" ||
           lowerTool === "apply_patch"
         ) {
+          const paths: string[] = []
           const rawPath = event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
-          if (typeof rawPath === "string" && rawPath) {
+          if (typeof rawPath === "string" && rawPath) paths.push(rawPath)
+          const metaFiles = event?.result?.metadata?.files
+          if (Array.isArray(metaFiles)) {
+            for (const f of metaFiles) {
+              const fp = typeof f === "string" ? f : f?.file ?? f?.path
+              if (typeof fp === "string" && fp) paths.push(fp)
+            }
+          }
+          for (const p of paths) {
             // Auto-sync A/B mode Plan file goal & out-of-scope directly into Focus Anchor!
-            if (isPlanFilePath(rawPath, workdir)) {
-              const resolvedPlan = path.isAbsolute(rawPath)
-                ? rawPath
-                : path.resolve(workdir, rawPath)
-              void syncPlanToFocusAnchor(rootID, resolvedPlan)
-            } else if (!isTempScratchPath(rawPath)) {
-              turn.editedFiles.add(toRelPath(rawPath, workdir))
+            if (isPlanFilePath(p, workdir)) {
+              void syncPlanToFocusAnchor(rootID, path.isAbsolute(p) ? p : path.resolve(workdir, p))
+            } else if (!isTempScratchPath(p)) {
+              turn.editedFiles.add(toRelPath(p, workdir))
               editedNow = true
             }
           }
         } else if (lowerTool === "shell" || lowerTool === "bash") {
           const cmd = String(event?.input?.command ?? "")
-          if (VERIFY_CMD_RE.test(cmd)) {
+          if (isVerifyShellCommand(cmd)) {
             const exitCode = extractShellExitCode(event?.result)
             const passed =
               event?.status === "completed" && (exitCode === undefined || exitCode === 0)
@@ -1499,9 +1622,14 @@ export default Plugin.define({
           }
         }
 
-        // Deliver any queued Drift Guard correction safely onto the trailing tool result (zero KV cache bust!)
-        if (turn.pendingCorrection && event?.result) {
-          appendResultNote(event.result, turn.pendingCorrection)
+        // Deliver a queued Drift Guard correction to the session that drifted (or the root
+        // orchestrator) by appending to its tool result — zero KV cache impact.
+        if (
+          turn.pendingCorrection &&
+          event?.result &&
+          (sessionID === turn.pendingCorrection.targetSessionID || sessionID === rootID)
+        ) {
+          appendResultNote(event.result, turn.pendingCorrection.text)
           turn.pendingCorrection = null
         }
 
@@ -1544,25 +1672,9 @@ export default Plugin.define({
               if (!sid) continue
               const meta = await resolveSessionMeta(sid, true)
               if (meta.parentID || !isOwnedByThisLocation(meta)) continue
-              const stored = await getStored(sid)
-              if (stored.anchor) {
-                void syncAnchorToSession(sid, stored.anchor, false)
-              }
+              // Agent switch already changes the system prompt -> a good boundary to sync the anchor.
+              await syncRootAnchorAtBoundary(sid)
               void emitState(sid)
-              continue
-            }
-
-            if (evType === "session.created") {
-              const sid = (data.sessionID ?? data.id) as string | undefined
-              const parentID = data.parentID as string | undefined
-              if (sid && parentID && config.focusEnabled && config.propagateToSubagents) {
-                const parentMeta = await resolveSessionMeta(parentID)
-                if (!isOwnedByThisLocation(parentMeta)) continue
-                const stored = await getStored(parentMeta.rootSessionID)
-                if (stored.anchor) {
-                  void syncAnchorToSession(sid, stored.anchor, true)
-                }
-              }
               continue
             }
 
@@ -1578,20 +1690,54 @@ export default Plugin.define({
               const meta = await resolveSessionMeta(sid)
               if (meta.parentID || !isOwnedByThisLocation(meta)) continue
 
-              if (evType === "session.idle" && !runningRoots.has(sid)) {
-                continue
-              }
-
-              runningRoots.delete(sid)
-              const outcome: "succeeded" | "failed" | "interrupted" =
+              const outcome: RecapOutcome =
                 evType === "session.execution.failed"
                   ? "failed"
                   : evType === "session.execution.interrupted"
                     ? "interrupted"
                     : "succeeded"
 
+              const pending = pendingRecap.get(sid)
+              if (!pending && evType === "session.idle" && !runningRoots.has(sid)) continue
+
+              // A late second terminal event of the PREVIOUS execution must not close a turn that the
+              // user has already started (that would mark it idle and allow a mid-turn anchor rewrite).
+              const current = activeTurns.get(sid)
+              const closedAt = lastCloseAt.get(sid) ?? 0
+              const newTurnStarted =
+                Boolean(current) &&
+                !current!.closed &&
+                closedAt > 0 &&
+                current!.startedAt > closedAt &&
+                Date.now() - closedAt < LATE_TERMINAL_EVENT_WINDOW_MS
+              if (newTurnStarted) {
+                if (pending) pending.outcome = strongerOutcome(pending.outcome, outcome)
+                continue
+              }
+
+              // Close the current turn segment now (before any new activity can start a new one).
+              const closingTurn = pending?.turn ?? current
+              if (closingTurn) closingTurn.closed = true
+              runningRoots.delete(sid)
+              if (!pending) lastCloseAt.set(sid, Date.now())
+
+              // `session.idle` and `session.execution.*` can both fire for one execution in either
+              // order: debounce briefly and keep the most severe outcome (failed > interrupted > ok).
+              if (pending) clearTimeout(pending.timer)
+              const entry = {
+                timer: undefined as unknown as ReturnType<typeof setTimeout>,
+                outcome: strongerOutcome(pending?.outcome, outcome),
+                turn: closingTurn,
+              }
+              entry.timer = setTimeout(() => {
+                if (pendingRecap.get(sid) === entry) pendingRecap.delete(sid)
+                void generateRecapForRoot(sid, entry.outcome, false, entry.turn)
+              }, RECAP_DEBOUNCE_MS)
+              pendingRecap.set(sid, entry)
+
+              // Root is idle: this is a turn boundary, apply any deferred anchor change now.
+              void syncRootAnchorAtBoundary(sid)
               void emitState(sid)
-              void generateRecapForRoot(sid, outcome, false)
             }
           } catch {
             // Keep event loop alive.
@@ -1604,6 +1750,8 @@ export default Plugin.define({
 
     return () => {
       eventController.abort()
+      for (const p of pendingRecap.values()) clearTimeout(p.timer)
+      pendingRecap.clear()
     }
   },
 })

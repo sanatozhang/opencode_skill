@@ -20,14 +20,17 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - `coder-review`（子 Agent，Model B 零上下文盲审）：只读独立复查改动与计划一致性
   - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审与独立重验
 - **方案双盲审默认 `A + B`，Model C 可选接入 & 阈值防打扰**
+  - `hybrid` 代码评审：Model A 先做有状态评审；仅当改动有风险（≥3 文件 / 约 ≥150 行、并发/安全/schema/迁移/公共 API、第 2 轮及以后，或审计显示验证缺失/失败/UNKNOWN）时才额外派发零上下文 `architect-review`，小而已验证的改动直接 PASS，节省 Model A 费用
   - 默认 `planReviewMode: "auto"`：预估**有效代码改动（排除格式化、空行、注释、样板代码）< 100 行**且无高风险架构/数据变更时自动跳过，避免小改动频繁触发；≥ 100 行自动并发派发双盲审（1 轮封顶），Architect 过滤越界建议并修订后再交给人工终审
   - 默认 `planReviewModel: ""`（不启用第三模型，仅用 `A + B`）；在 `/ab-config` 配置 Model C 或在对话框直接指定（如「用某模型做 C 加强 review」）后自动切为 **`C + B`**（始终保持 2 份评审意见不混乱）
 - **对话框实时配置覆盖（仅限当前 Session，不改全局配置）**
   - 通过内置 `ab_update_config` 工具，用户在聊天输入框直接说「用 `<model>` 做 C 模型加强 review」「恢复默认 A+B」「这次方案跑盲审 / 跳过方案盲审」「切到全自动」「开启严格白名单」「最大轮数调到 8」等，均**当轮实时生效且严格限定在当前 Session 内**，绝不修改全局 `~/.config/opencode/ab-mode.json` 或影响其他 Tab（修改全局默认请走 `/ab-config`）
-- **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮），在 `/ab-config` 调高默认轮数也会立刻同步生效到当前会话
-- **零 KV Cache 失效**：Server/TUI 动态状态不污染双端 System Prompt Prefix
+- **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮）。对话中的轮数指令必须带「轮 / rounds」字样（如「再加 2 轮」「轮数调到 8」），「把超时调到 30 秒」「增加 3 次重试」这类普通需求不会误改轮数；`/ab --rounds=1` 等**低于默认值的会话级轮数会被保留**，不会被自动抬回默认值
+- **客观审计直达 Model A（准确率护栏）**：Coder 结束后，插件把基于真实工具遥测的审计（实际改动文件、最后一次编辑后是否跑过 build/test/lint 及真实退出码 `PASSED/FAILED/UNKNOWN`、计划第 7 节哪些验证命令没跑、diff 自检、盲自审、越界拦截）**追加到 Architect 下一次工具结果末尾**（也可用 `ab_inspect_subagent` 获取），Model A 以此为准而非 Coder 的自述。只有真实的构建/测试/lint 命令或计划第 7 节命令才算"验证"，拿不到退出码按 `UNKNOWN` 处理
+- **Model A 不写代码（成本护栏）**：Architect / Investigator 通过 shell 修改文件、git 状态或安装依赖时（`sed -i`、重定向写源码、`python -c` 写文件、`git commit` 等）会转为**向你确认**；写入 `/tmp` 等临时目录与计划目录不受影响
+- **零 KV Cache 失效**：Agent 的 instructions / description 对同一语言完全静态（不再插入模型名、模式、轮数等动态值），实时配置只放在会话级 `ab-mode-state` 条目；修改轮数/评审模式等不会重建 Agent prompt，只有模型或语言变化才会 reload Agent；所有插件提示均追加在工具结果末尾
 - **并行多 Coder 防撞护栏**：同波次并发运行多个 `coder` 时，自动检测并拦截对同一文件的并发覆写，防止多分支改动互相覆盖
-- **主界面实时监控 + 自动 Watchdog**：输入框上方展示所有在跑子 Agent 的实时工具与健康度；15 秒巡检卡死/待授权子会话并自动唤醒 Architect 自愈
+- **主界面实时监控 + 自动 Watchdog**：输入框上方展示所有在跑子 Agent 的实时工具与健康度（监控更新按子会话串行、异步执行，不阻塞 Agent 的工具调用）；15 秒巡检一次：子 Agent 静默超过 180 秒（带 timeout 的 shell 命令按其 timeout + 30 秒）且主会话空闲时才唤醒 Architect 自愈；**等待权限审批只在 TUI 提示你，不再唤醒 Model A**（Model A 无法替你审批，唤醒只会浪费 token）
 - **推荐开启嵌套子代理深度**：如需启用 `coder` 交付前自动派发 `coder-review` 零上下文盲审，建议在 `~/.config/opencode/opencode.json` 中配置：
   ```json
   { "experimental": { "subagent_depth": 2 } }
@@ -52,11 +55,13 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - 执行中自动折叠成 1 行极简主题条（带实时步数/改动文件数），与 `ab-mode` 实时子 Agent 面板互不遮挡
 - **上下文感知主题锚点（Focus Anchor，抗 `/compact` 遗忘）**
   - 结合会话标题、最近 Recap 与近期对话上下文自动提炼具体主题（杜绝空泛的「继续修复/做得更好」），并在 `ab-mode` 写完 Plan 文件时自动同步目标与不做清单
-  - 通过 `session.instructions.entry` 增量上下文块注入（**不改写 system prefix，保 KV Cache**），并在 `compaction` 钩子中声明完整保留
-  - 自动传播给所有子代理（含 `ab-mode` 的 `coder` / `coder-review` / `architect-review`），从 Step 1 就受同一主题约束
+  - 通过 `session.instructions.entry` 注入，并在 `compaction` 钩子中声明完整保留
+  - **KV Cache 友好**：锚点只在真正变化时改写（辅助模型对仍然适用的锚点返回 `keep`，不再每条消息改一次措辞；来自已批准 Plan 的锚点除非用户明确转向新任务否则保持不变），且只在轮次边界（用户发消息 / 主会话空闲）写入，绝不在工具循环中途改动
+  - 自动传播给所有子代理（含 `ab-mode` 的 `coder` / `coder-review` / `architect-review`）：只通过子代理的 prompt 传递（不在子会话运行中写条目），续派同一子代理时仅在锚点变化后才重复附带
 - **执行中防跑偏守卫（Drift Guard）**
   - 每隔若干步工具调用（默认 8 步）后台异步比对工具轨迹/改动文件与主题锚点
-  - 贴合主题时完全静音；仅在判定偏离时亮黄/红灯，并将纠偏提示附在下一条工具结果末尾（零 KV Cache 失效）
+  - 贴合主题时完全静音；仅在判定偏离时亮黄/红灯，并将纠偏提示附在**偏离的那个会话（或主会话）**下一条工具结果末尾（零 KV Cache 失效），不会误投给并行的其他 Coder
+  - 每个执行片段独立计数：子代理结果唤醒主会话后会开启新的追踪片段，偏离检查次数上限不会在 A/B 长流程中被提前耗尽
 - **多工作区严格隔离**
   - 每个插件实例仅处理所属 `location.directory` 下的会话，消除多 Tab / 多项目并开时的重复调用与状态竞态
 - **命令面（2 个零 token 命令）**
@@ -124,7 +129,8 @@ cp focus-recap.example.json ~/.config/opencode/focus-recap.json
 | `autoSteerOnDrift` | `true` | 判定偏离时自动注入 KV-Cache 安全纠偏提醒 |
 | `propagateToSubagents` | `true` | 自动约束 `ab-mode` 与所有子代理 |
 | `driftCheckInterval` | `8` | 触发后台偏离检查的工具步数间隔 |
-| `helperModel` | `""` | 可选辅助模型（`provider/model`），留空自动使用默认模型 |
+| `helperModel` | `""` | 可选辅助模型（`provider/model`）；留空时依次使用 `opencode.json` 的 `small_model`（项目级优先）→ 默认模型 |
+| `enabled` 关闭时 | — | 已注入会话的主题锚点会被一并撤回 |
 
 ---
 
@@ -140,9 +146,12 @@ cp focus-recap.example.json ~/.config/opencode/focus-recap.json
     ├── ab-mode/
     │   ├── server.ts         # 服务端插件（Agent / /ab / Watchdog / RPC）
     │   ├── tui.tsx           # TUI 插件（实时状态栏 / /ab-watch / /ab-config）
+    │   ├── lib.ts            # 纯函数（shell 写操作识别 / 轮数指令 / 验证命令 / Plan 解析）
     │   └── rpc.ts            # 共享 RPC 契约
     └── focus-recap/
         ├── server.ts         # 服务端插件（Focus Anchor / Drift Guard / Recap / RPC）
         ├── tui.tsx           # TUI 插件（底部 Recap 卡片 / 历史面板 / /recap / /focus）
+        ├── lib.ts            # 纯函数（锚点更新决策 / Recap 结果合并 / small_model 解析）
         └── rpc.ts            # 共享 RPC 契约
+└── tests/                    # `npm test`（node --test，无需安装依赖）
 ```

@@ -1,0 +1,190 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import {
+  classifyExitCode,
+  extractSessionIDFromText,
+  isSessionIDLike,
+  isVerifyCommand,
+  isWriteShellCommand,
+  matchPlanVerifyCommand,
+  parseAllowedFilesFromPlanContent,
+  parseRoundDirective,
+  parseVerifyCommandsFromPlanContent,
+  TEMP_WRITE_ROOTS,
+} from "../plugins/ab-mode/lib.ts"
+
+test("isWriteShellCommand: detects file/git/package mutations", () => {
+  const writes = [
+    "rm -rf build",
+    "  mv a b",
+    "cd src && cp a.ts b.ts",
+    "echo hi > out.txt",
+    "cat <<EOF > src/a.ts\nx\nEOF",
+    "sed -i 's/a/b/' src/a.ts",
+    "sed -e 's/a/b/' -i.bak f",
+    "perl -pi -e 's/a/b/' f",
+    `python3 -c "open('a.py','w').write('x')"`,
+    `node -e "require('fs').writeFileSync('a','b')"`,
+    "find . -name '*.log' | xargs rm",
+    "find . -name '*.tmp' -delete",
+    "git restore src/a.ts",
+    "git stash",
+    "git stash pop",
+    "git branch -D feature",
+    "git -C repo commit -m x",
+    "npm install lodash",
+    "pnpm add zod",
+    "pip install requests",
+    "awk '{print > \"out.txt\"}' f",
+    "ls | tee notes.txt",
+    "tar -xzf a.tgz",
+  ]
+  for (const c of writes) assert.equal(isWriteShellCommand(c), true, c)
+})
+
+test("isWriteShellCommand: read-only commands pass", () => {
+  const reads = [
+    "git status",
+    "git diff -- src/a.ts",
+    "git log --oneline -n 5",
+    "git stash list",
+    "git stash show -p",
+    "git branch -a",
+    "grep -rn 'a > b' src",
+    "rg 'x' src 2>/dev/null",
+    "npm test 2>&1 | tail -50",
+    "pytest -q > /dev/null 2>&1",
+    "sed -n '1,40p' src/a.ts",
+    "cat package.json",
+    "ls -la &>/dev/null",
+    "awk '$1 > 5 {print $2}' f",
+  ]
+  for (const c of reads) assert.equal(isWriteShellCommand(c), false, c)
+})
+
+test("isWriteShellCommand: allowed roots permit scratch & plan writes", () => {
+  const roots = [...TEMP_WRITE_ROOTS, "/Users/me/.opencode/plan/", ".opencode/plans/"]
+  assert.equal(isWriteShellCommand("python repro.py > /tmp/out.txt 2>&1", { allowedWriteRoots: roots }), false)
+  assert.equal(isWriteShellCommand("npm test | tee /tmp/test.log", { allowedWriteRoots: roots }), false)
+  assert.equal(isWriteShellCommand("echo x > $TMPDIR/a", { allowedWriteRoots: roots }), false)
+  assert.equal(isWriteShellCommand("echo x > src/a.ts", { allowedWriteRoots: roots }), true)
+  assert.equal(isWriteShellCommand("npm test | tee src/log", { allowedWriteRoots: roots }), true)
+})
+
+test("session id extraction is strict", () => {
+  assert.equal(extractSessionIDFromText("修复了 sessionStorage 的读取问题"), undefined)
+  assert.equal(extractSessionIDFromText("working in the background (sessionID: ses_01ABCdef234567)"), "ses_01ABCdef234567")
+  assert.equal(isSessionIDLike("ses_abc123XYZ"), true)
+  assert.equal(isSessionIDLike("session"), false)
+})
+
+test("parseRoundDirective: requires 轮/rounds, ignores ordinary numbers", () => {
+  for (const t of ["把请求超时调到 30 秒", "给接口增加 3 次重试", "字体大小改为 14", "失败后再加 2 次重试", "继续", "max retries = 5"]) {
+    assert.equal(parseRoundDirective(t), null, t)
+  }
+  assert.deepEqual(parseRoundDirective("再加 2 轮"), { kind: "add", n: 2 })
+  assert.deepEqual(parseRoundDirective("add 3 more rounds"), { kind: "add", n: 3 })
+  assert.deepEqual(parseRoundDirective("轮数调到 8"), { kind: "set", n: 8 })
+  assert.deepEqual(parseRoundDirective("最大轮数改为6"), { kind: "set", n: 6 })
+  assert.deepEqual(parseRoundDirective("设为 5 轮"), { kind: "set", n: 5 })
+  assert.deepEqual(parseRoundDirective("rounds=4"), { kind: "set", n: 4 })
+  assert.deepEqual(parseRoundDirective("重置轮次"), { kind: "reset" })
+  assert.deepEqual(parseRoundDirective("多跑几轮吧"), { kind: "expand" })
+})
+
+test("verification recognition: positive list + plan commands", () => {
+  assert.equal(isVerifyCommand("mkdir -p build"), false)
+  assert.equal(isVerifyCommand("npm install"), false)
+  assert.equal(isVerifyCommand("python script.py"), false)
+  assert.equal(isVerifyCommand("npm test"), true)
+  assert.equal(isVerifyCommand("pnpm run typecheck"), true)
+  assert.equal(isVerifyCommand("cargo test -p core"), true)
+  assert.equal(isVerifyCommand("./gradlew :app:testDebugUnitTest"), true)
+  assert.equal(isVerifyCommand("python scripts/repro_crash.py --case 3", ["python scripts/repro_crash.py"]), true)
+  assert.equal(matchPlanVerifyCommand("cd app &&  make  verify", ["make verify"]), "make verify")
+})
+
+test("classifyExitCode: unknown exit code is NOT treated as pass", () => {
+  assert.equal(classifyExitCode(0, false), "passed")
+  assert.equal(classifyExitCode(1, false), "failed")
+  assert.equal(classifyExitCode(undefined, false), "unknown")
+  assert.equal(classifyExitCode(0, true), "failed")
+})
+
+const PLAN = `# Fix crash
+
+## 3. Allowed Files
+- \`src/a.ts\` (Modify) — logic
+- \`tests/a.test.ts\` (Create)
+- see https://example.com
+
+## 7. Verification Commands
+- \`npm test -- a.test.ts\`
+- \`npx tsc --noEmit\`
+\`\`\`bash
+# repro
+$ python scripts/repro.py --case 3
+\`\`\`
+
+## 8. Self-Check
+- \`src/other.ts\`
+`
+
+test("plan parsing: allowed files & verification commands", () => {
+  assert.deepEqual(parseAllowedFilesFromPlanContent(PLAN).sort(), ["src/a.ts", "tests/a.test.ts"])
+  assert.deepEqual(parseVerifyCommandsFromPlanContent(PLAN), [
+    "npm test -- a.test.ts",
+    "npx tsc --noEmit",
+    "python scripts/repro.py --case 3",
+  ])
+})
+
+// ---- Regression cases from independent review ----
+
+test("verify recognition is anchored to the command position", () => {
+  for (const c of ["cat jest.config.js", "grep -rn pytest .", "cat eslint.config.js", "ls node_modules/.bin/tsc", "rg vitest src"]) {
+    assert.equal(isVerifyCommand(c), false, c)
+  }
+  for (const c of ["cd app && npm test", "CI=1 npx vitest run", "uv run pytest -q", "python -m pytest tests", "time cargo test"]) {
+    assert.equal(isVerifyCommand(c), true, c)
+  }
+})
+
+test("plan command match is forward-only (fragments never count)", () => {
+  assert.equal(matchPlanVerifyCommand("cd repo", ["cd repo && npm test"]), undefined)
+  assert.equal(matchPlanVerifyCommand("npm run", ["npm run test:unit"]), undefined)
+  assert.equal(matchPlanVerifyCommand("npm run test", ["npm run test:unit"]), undefined)
+  assert.equal(matchPlanVerifyCommand("cd repo && npm test", ["npm test"]), "npm test")
+  assert.equal(isVerifyCommand("cd repo", ["cd repo && npm test"]), false)
+})
+
+test("negated round requests never expand the budget", () => {
+  for (const t of ["no more rounds please", "不要再加轮数了", "别再加 2 轮了", "don't add more rounds"]) {
+    assert.equal(parseRoundDirective(t), null, t)
+  }
+})
+
+test("temp-dir carve-out covers binaries; traversal and absolute rm paths caught", () => {
+  const roots = TEMP_WRITE_ROOTS
+  for (const c of ["mkdir -p /tmp/review", "rm /tmp/x", `echo hi > "/tmp/x"`, "touch /tmp/a /tmp/b"]) {
+    assert.equal(isWriteShellCommand(c, { allowedWriteRoots: roots }), false, c)
+  }
+  for (const c of ["command rm -rf src", "/bin/rm -rf src", "echo x > /tmp/../Users/me/src/a.ts", "rm /tmp/x src/a.ts", "sudo rm -rf build"]) {
+    assert.equal(isWriteShellCommand(c, { allowedWriteRoots: roots }), true, c)
+  }
+})
+
+test("read-only commands previously misflagged", () => {
+  for (const c of ["[[ a > b ]] && echo ok", `python -c "import sys; sys.stdout.write('x')"`, "git tag -l", "git tag", "git worktree list", "unzip -l a.zip", "git config --get user.name"]) {
+    assert.equal(isWriteShellCommand(c), false, c)
+  }
+})
+
+test("plan prose in backticks is not a verification command", () => {
+  const plan = `## 7. Verification Commands
+- Run \`npm test\` and expect \`all tests pass\` with \`exit code 0\`.
+- Repro: \`./scripts/repro.sh\`
+- Touch \`src/a.ts\` only
+`
+  assert.deepEqual(parseVerifyCommandsFromPlanContent(plan), ["npm test", "./scripts/repro.sh"])
+})

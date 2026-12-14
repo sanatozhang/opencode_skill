@@ -17,5 +17,8 @@
   ],
   "peerDependencies": {
     "@opencode/plugin": "*"
+  },
+  "scripts": {
+    "test": "node --test tests/"
   }
 }

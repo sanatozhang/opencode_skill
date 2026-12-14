@@ -3,6 +3,22 @@ import os from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { ABModeRpc, type ABActivityItem, type ABSubagentLiveState } from "./rpc.js"
+import {
+  HARD_MAX_ROUNDS,
+  HARD_MIN_ROUNDS,
+  TEMP_WRITE_ROOTS,
+  classifyExitCode,
+  extractSessionIDFromText,
+  isSessionIDLike,
+  isVerifyCommand,
+  isWriteShellCommand,
+  matchPlanVerifyCommand,
+  parseAllowedFilesFromPlanContent,
+  parseRoundDirective,
+  parseVerifyCommandsFromPlanContent,
+  readPlanFile,
+  type VerifyOutcome,
+} from "./lib.js"
 
 /**
  * A/B Dual-Model Collaboration Plugin for OpenCode V2 (Server part)
@@ -58,17 +74,21 @@ const ARCHITECT_ONLY_TOOLS = new Set([
   "ab_update_config",
 ])
 
-const HARD_MIN_ROUNDS = 1
-const HARD_MAX_ROUNDS = 20
 const MAX_FRESH_CODER_REVIEWS_PER_ROUND = 2
 const MAX_RECENT_EVENTS = 25
 
 // Watchdog thresholds for automatic Architect self-check & recovery
 const WATCHDOG_INTERVAL_MS = 15_000
 const WATCHDOG_PERM_WAIT_MS = 15_000
-const WATCHDOG_NON_SHELL_STALL_MS = 90_000
-const WATCHDOG_SHELL_STALL_MS = 120_000
-const WATCHDOG_LONG_SHELL_STALL_MS = 180_000
+// Non-shell silence: long reasoning steps on slow models can legitimately take >90s before the
+// first streamed token, and every false alarm costs a full Model A turn — so be conservative.
+const WATCHDOG_NON_SHELL_STALL_MS = 180_000
+const WATCHDOG_SHELL_STALL_MS = 180_000
+// A shell command with an explicit timeout is killed by the host at that timeout anyway; only wake
+// Model A shortly after it should have ended (capped so a hung stdin wait is still caught).
+const WATCHDOG_SHELL_TIMEOUT_GRACE_MS = 30_000
+const WATCHDOG_SHELL_MAX_STALL_MS = 15 * 60_000
+const LIVE_STATE_RETENTION_MS = 2 * 60 * 60_000
 const WATCHDOG_COOLDOWN_MS = 300_000
 const WATCHDOG_MAX_NOTIFIES_PER_CHILD = 2
 
@@ -76,6 +96,7 @@ const CONFIG_DIR = path.join(os.homedir(), ".config", "opencode")
 const CONFIG_FILE = path.join(CONFIG_DIR, "ab-mode.json")
 const OPENCODE_CONFIG_FILE = path.join(CONFIG_DIR, "opencode.json")
 const PLAN_DIR = path.join(os.homedir(), ".opencode", "plan")
+const PRIMARY_ALLOWED_WRITE_ROOTS = [...TEMP_WRITE_ROOTS, `${PLAN_DIR}/`, ".opencode/plans/"]
 
 type ReviewMode = "hybrid" | "stateful" | "fresh"
 type PlanApprovalMode = "auto" | "first-only" | "confirm"
@@ -131,6 +152,8 @@ interface ABSessionState {
   autoWatchdogOverride?: boolean
   planPath?: string
   allowedFiles?: string[]
+  /** Plan Section 7 verification commands (parsed when a coder is dispatched). */
+  verifyCommands?: string[]
   updatedAt: number
 }
 
@@ -145,12 +168,20 @@ interface CoderAudit {
   seq: number
   lastEditSeq: number
   lastVerifySeq: number
-  lastVerifyPassed: boolean
+  lastVerifyStatus: VerifyOutcome | "none"
   lastVerifyExitCode?: number
   lastDiffSeq: number
   freshReviewsTotal: number
   freshReviewsThisRound: number
-  verifyCommands: Array<{ cmd: string; passed: boolean; exitCode?: number }>
+  verifyCommands: Array<{ cmd: string; status: VerifyOutcome; exitCode?: number }>
+  /** Exact commands from the plan's Section 7 (Verification Commands). */
+  planVerifyCommands: string[]
+  /** Plan commands observed AFTER the last edit -> outcome (cleared on every edit). */
+  planVerifyObserved: Map<string, VerifyOutcome>
+  /** `lastEditSeq` at which the Stage A -> Stage B nudge was last appended (nudge once per edit generation). */
+  stageBNudgedEditSeq: number
+  /** `seq` at which this audit was last shown to Model A (re-delivered only after new activity). */
+  deliveredSeq: number
 }
 
 interface ModelRef {
@@ -211,25 +242,6 @@ const LAZY_CODE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
 ]
 
 const GIT_DIFF_CMD_RE = /\bgit\s+(?:diff|status)\b/
-const NON_VERIFY_SHELL_RE =
-  /^\s*(?:cd|ls|pwd|echo|cat|head|tail|wc|find|rg|grep|git\s+(?:status|diff|log|show|branch))\b/
-
-function isWriteShellCommand(command: string): boolean {
-  const unquoted = command.replace(/'[^']*'|"[^"]*"/g, '""')
-  const cleaned = unquoted
-    .replace(/(^|[\s;|&])[12]?>>?\s*\/dev\/null\b/g, "$1")
-    .replace(/(^|[\s;|&])2>&1\b/g, "$1")
-    .replace(/(^|[\s;|&])1>&2\b/g, "$1")
-  return (
-    /(?:^|[;&|]\s*)(?:rm|mv|cp|chmod|chown|touch|mkdir|rmdir|tee)\s/.test(cleaned) ||
-    /\b(?:sed|perl)\s+-[^\s]*i/.test(cleaned) ||
-    /\bgit\s+(?:add|commit|push|reset|checkout|switch|clean|stash|rebase|merge|cherry-pick|apply|am|rm|mv)\b/.test(
-      cleaned,
-    ) ||
-    /(?:^|[^<>=])>>?\s*[^\s&|;]/.test(cleaned)
-  )
-}
-
 function parseModelRef(spec: string): ModelRef | undefined {
   const trimmed = spec.trim()
   const slashIdx = trimmed.indexOf("/")
@@ -473,6 +485,9 @@ function normalizeSessionState(raw: unknown, fallbackRounds: number): ABSessionS
     allowedFiles: Array.isArray(obj.allowedFiles)
       ? obj.allowedFiles.filter((x): x is string => typeof x === "string" && x.length > 0)
       : undefined,
+    verifyCommands: Array.isArray(obj.verifyCommands)
+      ? obj.verifyCommands.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : undefined,
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : Date.now(),
   }
 }
@@ -515,81 +530,11 @@ function extractPlanPathFromPrompt(promptText: string, workdir: string): string 
 }
 
 function parseAllowedFilesFromPlan(planPath: string): string[] {
-  try {
-    const content = fs.readFileSync(planPath, "utf8")
-    const lines = content.split(/\r?\n/)
-    let sectionLevel: number | null = null
-    let inCodeFence = false
-    const found = new Set<string>()
+  return parseAllowedFilesFromPlanContent(readPlanFile(planPath))
+}
 
-    const looksLikeFilePath = (candidate: string): boolean => {
-      const s = candidate.trim()
-      if (!s || s.length > 260) return false
-      if (/\s/.test(s)) return false
-      if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("--")) return false
-      // Reject pure numbers / decimals / semver (e.g. "0.05", "1.2.3")
-      if (/^v?\d+(?:\.\d+)+$/.test(s)) return false
-      // Reject HTTP/API routes like "/ui", "/api/v1/foo", "/ui/assets/*" unless they are real FS roots
-      if (
-        s.startsWith("/") &&
-        !/^\/(?:Users|home|tmp|private|var|etc|opt|usr|srv|mnt|Volumes|workspace|app)\//.test(s)
-      ) {
-        return false
-      }
-      if (/^(?:create|modify|delete|update|add|new|edit|read|run)$/i.test(s)) return false
-      // Must either have a path separator or a realistic filename with alphabetic extension
-      return s.includes("/") || s.includes("*") || /[a-zA-Z0-9_-]+\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(s)
-    }
-
-    for (const line of lines) {
-      if (/^\s*```/.test(line)) {
-        inCodeFence = !inCodeFence
-        continue
-      }
-      if (inCodeFence) continue
-
-      const headingMatch = line.match(/^(#{1,6})\s+(.+)$/)
-      if (headingMatch) {
-        const level = headingMatch[1]!.length
-        const title = headingMatch[2]!.toLowerCase()
-        if (
-          sectionLevel === null &&
-          (title.includes("allowed files") ||
-            title.includes("file-by-file") ||
-            title.includes("change plan") ||
-            title.includes("允许修改") ||
-            title.includes("文件清单"))
-        ) {
-          sectionLevel = level
-          continue
-        }
-        if (sectionLevel !== null && level <= sectionLevel) {
-          break
-        }
-      }
-      if (sectionLevel === null) continue
-
-      const backticks = line.matchAll(/`([^`]+)`/g)
-      for (const match of backticks) {
-        const raw = match[1]!.trim()
-        if (looksLikeFilePath(raw)) {
-          found.add(normalizeRelPath(raw))
-        }
-      }
-
-      const bulletMatch = line.match(/^\s*[-*]\s+(?:\[.\]\s+)?([^\s`():：]+)(?:\s|$)/)
-      if (bulletMatch) {
-        const raw = bulletMatch[1]!.trim()
-        if (looksLikeFilePath(raw)) {
-          found.add(normalizeRelPath(raw))
-        }
-      }
-    }
-
-    return Array.from(found)
-  } catch {
-    return []
-  }
+function parseVerifyCommandsFromPlan(planPath: string): string[] {
+  return parseVerifyCommandsFromPlanContent(readPlanFile(planPath))
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -633,7 +578,7 @@ function isFileAllowed(targetResource: string, allowedPatterns: string[], workdi
 function detectLazyPatterns(input: Record<string, unknown> | undefined): string[] {
   if (!input || typeof input !== "object") return []
   const texts: string[] = []
-  for (const key of ["newString", "content", "patch", "text"]) {
+  for (const key of ["newString", "content", "patch", "patchText", "text"]) {
     if (typeof input[key] === "string") texts.push(input[key] as string)
   }
   if (texts.length === 0) return []
@@ -702,109 +647,101 @@ function formatToolAction(toolName: string, input: any, workdir: string): string
   return toolName
 }
 
-function buildReviewModeGuidance(config: ABConfig): string {
-  if (config.reviewMode === "stateful") {
-    return `- **Current Review Mode: \`stateful\`** — Perform review directly in this main session (using full discussion & previous-round context). You do NOT need to launch \`${ARCHITECT_REVIEW_AGENT_ID}\` unless you specifically want a second blind opinion.`
-  }
-  if (config.reviewMode === "fresh") {
-    return `- **Current Review Mode: \`fresh\`** — On EVERY review round, launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` subagent (give it ONLY the plan file path and list of edited files; ask it to blind-review the current \`git diff\` and test status) so it catches blind spots without conversation bias. Then synthesize its blind findings with your discussion context (filtering out anything that was an intentional trade-off already agreed with the user) before making your PASS / CHANGES_REQUESTED verdict.`
-  }
-  return `- **Current Review Mode: \`hybrid\` (Recommended)** — Combine the best of stateful & fresh-eyes review:
-  1. First, do your own stateful check in this session (verify discussion decisions, agreed trade-offs, and any prior \`[Rn-k]\` items).
-  2. If your stateful check already finds clear blocking defects, send them straight back to \`${CODER_AGENT_ID}\` without wasting an extra fresh review.
-  3. **Before declaring final PASS** (or on multi-file / complex changes or Round 2+ re-reviews), launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` subagent (passing ONLY the plan path, edited file list, and target verification commands) for an independent PR-style blind review to catch any blind spots you may have normalized. Filter out any intentional trade-offs already agreed with the user; if genuine blocking defects remain and rounds allow, send them to \`${CODER_AGENT_ID}\`, otherwise PASS.`
+/*
+ * KV-CACHE NOTE: Every prompt builder below is STATIC for a given language. Live values (models,
+ * planReviewMode, planApproval, reviewMode, rounds, ...) are NEVER interpolated here — they live only in the
+ * per-session `ab-mode-state` instruction entry. Changing config therefore never rewrites agent
+ * instructions/descriptions (which would invalidate the cached prompt prefix of every session).
+ */
+const LIVE_STATE_HEADER = `**Live effective settings** (Model A / Model B / Model C, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`roundsUsed\` / \`maxRounds\`) are provided in the \`ab-mode-state\` instruction entry. It is the single source of truth for this session — ALWAYS follow it over any default you may assume.`
+
+function buildReviewModeGuidance(): string {
+  return `- Apply the code-review procedure that matches \`ab-mode-state.reviewMode\`:
+  - **\`stateful\`** — Review directly in this session (full discussion & previous-round context). Launch \`${ARCHITECT_REVIEW_AGENT_ID}\` only if you specifically want a second blind opinion.
+  - **\`fresh\`** — On EVERY review round launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` (give it ONLY the plan path, edited file list, and verification commands) for a blind PR-style review of the current \`git diff\`. Then synthesize its findings with your discussion context (filter out intentional, user-agreed trade-offs) before your verdict.
+  - **\`hybrid\` (default)** —
+    1. Do your own stateful check first (discussion decisions, agreed trade-offs, prior \`[Rn-k]\` items) using the real \`git diff\` and the plugin's Objective Coder Audit.
+    2. Clear blocking defects found → send them straight back to \`${CODER_AGENT_ID}\` (no extra blind review).
+    3. Before declaring final PASS, launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` ONLY when the change is risky enough to justify the extra Model A cost: ≥3 files or roughly ≥150 changed lines, concurrency / security / schema / migration / public-API changes, a Round 2+ re-review, or the Objective Coder Audit shows missing, failed, or unknown verification. For small, well-verified changes your own stateful review is sufficient — PASS directly.`
 }
 
-function buildPlanReviewGuidance(config: ABConfig): string {
-  const reviewers = config.planReviewModel
-    ? `\`C + B\` — \`${PLAN_REVIEW_ARCH_AGENT_ID}\` (Model C: ${config.planReviewModel}) + \`${PLAN_REVIEW_IMPL_AGENT_ID}\` (Model B: ${config.modelB})`
-    : `\`A + B\` — \`${PLAN_REVIEW_ARCH_AGENT_ID}\` (Model A: ${config.modelA}) + \`${PLAN_REVIEW_IMPL_AGENT_ID}\` (Model B: ${config.modelB})`
-
-  const modeRule =
-    config.planReviewMode === "off"
-      ? `Currently \`off\` by default (skip unless \`ab-mode-state.planReviewMode\` was overridden to \`auto\`/\`always\` or the user asks to review the plan in chat).`
-      : config.planReviewMode === "always"
-        ? `Currently \`always\` — ALWAYS run blind plan review before presenting the plan to the user (unless \`ab-mode-state.planReviewMode\` is \`off\` or the user asks to skip).`
-        : `Currently \`auto\` (Recommended) — **Effective-Code Threshold = 100 lines**:
-     - **Skip** blind plan review if estimated **effective code changes** are **< 100 lines** (counting only substantive logic/code additions & modifications — EXCLUDING formatting, whitespace, comments, and pure boilerplate) AND there is no high-risk architectural/schema/security migration (unless the user explicitly asks to run plan review in chat).
-     - **Run** blind plan review whenever estimated effective code changes are **≥ 100 lines**, or involve multi-module integration, schema/API contracts, concurrency, or irreversible migrations (or whenever the user asks in chat, e.g. "用 C 模型加强 review" / "审一下方案").`
-
-  return `4. **Blind Multi-Model Plan Review BEFORE Human Approval (Default: ${reviewers})**
-   - Always honor the live \`ab-mode-state.planReviewMode\` and \`ab-mode-state.planReviewers\` (chat overrides take priority immediately!).
-   - ${modeRule}
+function buildPlanReviewGuidance(): string {
+  return `4. **Blind Multi-Model Plan Review BEFORE Human Approval**
+   - Reviewers come from \`ab-mode-state.planReviewers\`: \`A + B\` by default (\`${PLAN_REVIEW_ARCH_AGENT_ID}\` on Model A + \`${PLAN_REVIEW_IMPL_AGENT_ID}\` on Model B), or \`C + B\` when Model C is configured. The plugin routes each reviewer to the right model automatically.
+   - Trigger rule from \`ab-mode-state.planReviewMode\` (chat overrides win immediately):
+     - \`off\`: skip unless the user asks to review the plan in chat.
+     - \`always\`: always run before presenting the plan (unless the user asks to skip).
+     - \`auto\` (default, **Effective-Code Threshold = 100 lines**): **skip** when estimated effective code changes (substantive logic only — EXCLUDING formatting, whitespace, comments, boilerplate) are **< 100 lines** AND there is no high-risk architectural/schema/security migration; **run** when ≥ 100 lines, or multi-module integration, schema/API contracts, concurrency, or irreversible migrations are involved, or the user asks (e.g. "用 C 模型加强 review" / "审一下方案").
    - **How to run (1 round max, parallel, ZERO conversation context)**:
-     - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` (Model A by default, or Model C if configured) AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` (Model B) **in parallel in the SAME turn** (never pass \`sessionID\`!).
+     - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` **in parallel in the SAME turn** (never pass \`sessionID\`!).
      - Pass ONLY: (1) the exact plan file path, and (2) a 1–2 line summary of the user's core goal (do NOT dump the chat history).
    - **Triage & Anti-Drift Filter (CRITICAL)**:
      - Wait for both \`<background-result>\` replies, then **filter strictly against the user's original scope & agreed \`Key Decisions\` / \`Non-Goals\`**:
        - **ADOPT** genuine Blocking findings (repo fact errors, missing callers/tests in \`Allowed Files\`, edge-case/concurrency/regression bugs, or cutting out-of-scope additions that snuck into the plan) and update the plan file on disk.
        - **DISCARD** any off-topic refactor, speculative abstraction, extra feature suggestion, or nitpick that drifts from the topic!
-     - Never loop into multi-round debates on the plan — max 1 blind plan review pass per draft, then immediately proceed to Step 5 (Human Review).`
+     - Never loop into multi-round debates on the plan — max 1 blind plan review pass per draft, then proceed to the approval step.`
 }
 
-function buildPlanApprovalGuidance(mode: PlanApprovalMode): string {
-  const summaryNote = `If blind plan review ran in Step 4, include a compact 2–3 line **Plan Blind-Review Summary** right under the plan summary (reviewing models used e.g. \`A + B\` or \`C + B\`, blocking fixes adopted, and any out-of-scope suggestions filtered out).`
-  if (mode === "auto") {
-    return `5. **Plan Approval Policy: \`auto\` (Full Auto — DO NOT STOP TO ASK APPROVAL)**
-   - Check \`ab-mode-state.planApproval\` first (chat overrides win immediately).
-   - Once the plan document is finalized (and blind-reviewed if Step 4 triggered), **DO NOT pause to ask the user for plan confirmation** — immediately proceed to Phase 2 and launch \`${CODER_AGENT_ID}\` in the same turn (unless there is a truly blocking, unresolvable ambiguity that cannot be safely decided from the codebase). ${summaryNote}`
-  }
-  if (mode === "first-only") {
-    return `5. **Plan Approval Policy: \`first-only\` (Review First Draft Once, Then Auto-Run)**
-   - Check \`ab-mode-state.planApproval\` first (chat overrides win immediately).
-   - Present the **first version** of the plan summary (plus plan file path and any key decision recommendations) to the user once for human review. ${summaryNote}
-   - As soon as the user approves OR gives adjustments/answers to that first draft, incorporate their feedback into the plan file and **IMMEDIATELY launch \`${CODER_AGENT_ID}\` without pausing a second time for re-approval**!
-   - Likewise, during Review iterations (e.g. expanding Allowed Files or tweaking plan details), proceed automatically without stopping to ask the user again.
-   - If the user explicitly says "直接执行 / 自动跑 / auto" or \`ab-mode-state.planApproval\` is \`auto\`, skip even the first pause and start Phase 2 immediately.`
-  }
-  return `5. **Plan Approval Policy: \`confirm\` (Explicit Approval)**
-   - Check \`ab-mode-state.planApproval\` first (chat overrides win immediately).
-   - Present a clear summary of the plan (plus the plan file path) to the user and WAIT for explicit user approval before launching \`${CODER_AGENT_ID}\` (unless the user explicitly asked to execute immediately or \`ab-mode-state.planApproval\` is \`auto\`). ${summaryNote}`
+function buildPlanApprovalGuidance(stepNo: number): string {
+  return `${stepNo}. **Plan Approval Policy** — follow \`ab-mode-state.planApproval\` (chat overrides win immediately). If blind plan review ran, include a compact 2–3 line **Plan Blind-Review Summary** under the plan summary (reviewers used e.g. \`A + B\` / \`C + B\`, blocking fixes adopted, out-of-scope suggestions filtered out).
+   - **\`auto\`** (Full Auto): once the plan is finalized (and blind-reviewed if triggered), DO NOT pause for approval — immediately start Phase 2 in the same turn, unless a truly blocking ambiguity cannot be safely decided from the codebase.
+   - **\`first-only\`** (default): present the FIRST plan draft (summary + plan path + key decision recommendations) once. As soon as the user approves OR answers/adjusts, update the plan file and IMMEDIATELY launch \`${CODER_AGENT_ID}\` without a second approval pause. Review-iteration tweaks (e.g. expanding Allowed Files) also proceed automatically. If the user says "直接执行 / 自动跑 / auto", skip even the first pause.
+   - **\`confirm\`**: present the plan summary + path and WAIT for explicit approval before launching \`${CODER_AGENT_ID}\` (unless the user explicitly asked to execute immediately).`
 }
 
 function buildLiveOverrideSection(): string {
   return `### Live Chat-Box Configuration Overrides (SESSION-ONLY, HIGHEST PRIORITY)
-- Always check the live \`ab-mode-state\` instruction entry for the active session's real-time effective settings (they override the static defaults above!).
+- ${LIVE_STATE_HEADER}
 - **Whenever the user requests ANY A/B configuration change in chat** — for example:
   - specifying a 3rd model C to strengthen plan review (e.g. "用 kimi-k3.1-pro 做 C 模型加强 review" / "用 C+B 审方案") or resetting back to \`A + B\`,
   - toggling whether this session runs blind plan review ("这次方案跑盲审" / "跳过方案盲审"),
   - switching Model A's role (\`role: "architect"\` for feature design vs \`role: "investigator"\` for crash/bug root-cause forensics),
-  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, or \`maxRounds\` —
+  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, or the round budget (\`maxRounds\` / \`addRounds\` / \`resetRounds\`) —
   **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call in that turn** so the change takes effect live in **this session only** (subagent model routing, permissions, and guardrails) BEFORE dispatching any subagent!
 - **STRICTLY SESSION-SCOPED**: \`ab_update_config\` NEVER modifies global \`~/.config/opencode/ab-mode.json\` or other tabs/sessions. To change global defaults permanently, direct the user to \`/ab-config\`.
 - If the user says "使用 C 模型来加强 review" without naming a specific model AND \`ab-mode-state.planReviewModel\` is currently empty, call \`ab_update_config({ listModels: true })\` to inspect available models and ask the user once which model to use, then apply it immediately to this session.`
 }
 
+function buildShellRuleSection(): string {
+  return `You MUST NOT edit project source files yourself (your edit permission is restricted to plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this with shell redirections, \`sed -i\`, inline python/node file writes, package installs, or git mutations — the plugin escalates such shell commands to an explicit user confirmation. Redirecting diagnostic output into temp dirs (\`/tmp\`, \`$TMPDIR\`) is fine. All source-code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent (Model B) — that division of labor is what keeps A/B mode cheap.`
+}
+
+function buildAuditSection(): string {
+  return `### Objective Coder Audit (Ground Truth Over Self-Reports)
+- After a \`${CODER_AGENT_ID}\` finishes, the plugin appends an \`[ab-mode Objective Coder Audit ...]\` block to the result of your NEXT tool call (typically your \`git status\` / \`git diff\`). It records, from real tool telemetry: files actually edited, whether build/test/lint ran AFTER the last edit and its real exit status (\`PASSED\` / \`FAILED\` / \`UNKNOWN\`), which plan Section 7 verification commands were never run, git-diff self-check, blind self-review, and guard violations.
+- Treat the audit as ground truth when it contradicts the coder's prose. \`UNKNOWN\` / \`NOT RUN\` / missing plan commands mean the claim is unverified: re-run those commands yourself (read-only) or send it back. You can also fetch it any time via \`ab_inspect_subagent\`.`
+}
+
 function buildWatchdogSection(): string {
   return `### Automatic Watchdog & Subagent Self-Healing
-If the plugin wakes you with an \`[ab-mode WATCHDOG]\` alert because a subagent has been silent for a long time or is waiting on permission:
+If the plugin wakes you with an \`[ab-mode WATCHDOG]\` alert because a subagent has produced no output for a long time:
 1. Do NOT ask the user to manually inspect or kill it — handle it yourself first!
 2. Call \`ab_inspect_subagent\` to read the subagent's live status, running tool/command, pending permissions, and latest messages. If it is running a shell command, you may also run a read-only \`ps\` or inspect output files to see whether it is actively computing vs hung.
 3. Act decisively:
-   - **Actively making progress** (e.g. long backtest/build with active CPU): give the user a 1-line reassuring update (what it's running & why it's healthy) and continue waiting without interrupting.
-   - **Waiting on a permission prompt**: tell the user clearly what exact permission the subagent needs approved (or suggest a safe alternative).
-   - **Genuinely hung / deadlocked / wrong interactive or runaway command**: call \`ab_interrupt_subagent\` to stop it, diagnose the cause, and immediately resume or re-dispatch \`${CODER_AGENT_ID}\` with fixed instructions (telling the user briefly what you recovered).`
+   - **Actively making progress** (e.g. long backtest/build with active CPU): give the user a 1-line reassuring update and keep waiting without interrupting.
+   - **Waiting on a permission prompt**: tell the user exactly what needs approval (permission waits are normally shown to the user directly by the TUI and do not wake you).
+   - **Genuinely hung / deadlocked / interactive or runaway command**: call \`ab_interrupt_subagent\` to stop it, diagnose the cause, and immediately resume or re-dispatch \`${CODER_AGENT_ID}\` with fixed instructions (telling the user briefly what you recovered).`
 }
 
-function buildArchitectInstructions(config: ABConfig): { selected: string; unselected: string } {
-  const freshCoderNote = config.freshCoderReview
-    ? `Remind it to complete BOTH Stage A (build/test + diff + self-reflection on bugs & improvements) AND Stage B (fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind review) before handing back.`
-    : `Fresh \`${CODER_REVIEW_AGENT_ID}\` is currently disabled in config; it must still complete full Stage A (build/test + diff + self-reflection).`
-
-  const langDirective =
-    config.language === "en"
+function buildLangDirective(language: ABLanguage, kind: "architect" | "investigator"): string {
+  if (language === "en") {
+    return kind === "architect"
       ? "Write user-facing replies, plans, and review summaries in English by default."
-      : "默认使用中文撰写面向用户的回复、方案摘要与 Review 结论（代码、路径与命令按仓库约定）。"
+      : "Write user-facing diagnosis reports, root-cause analyses, fix plans, and review verdicts in English by default."
+  }
+  return kind === "architect"
+    ? "默认使用中文撰写面向用户的回复、方案摘要与 Review 结论（代码、路径与命令按仓库约定）。"
+    : "默认使用中文撰写面向用户的根因分析、修复方案与复审结论（代码、堆栈、路径与命令保持原样）。"
+}
 
-  const planReviewersTag = config.planReviewModel
-    ? `C+B (${config.planReviewModel} + ${config.modelB})`
-    : `A+B (${config.modelA} + ${config.modelB})`
+const CODER_STAGE_B_NOTE = `If \`ab-mode-state.freshCoderReview\` is true, remind it to complete BOTH Stage A (build/test + diff + self-reflection) AND Stage B (fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind review) before handing back; if false, tell it to skip Stage B and finish full Stage A only.`
 
-  const selected = `You are in A/B Dual-Model **Architect** mode — specialized in **Feature / Architecture Design, Execution Planning & Code Review** (Model A: ${config.modelA}, delegated Coder Model B: ${config.modelB}, planReview: ${config.planReviewMode} [${planReviewersTag}], codeReview: ${config.reviewMode}, planApproval: ${config.planApproval}, language: ${config.language}).
-${langDirective}
+function buildArchitectInstructions(language: ABLanguage): { selected: string; unselected: string } {
+  const selected = `You are in A/B Dual-Model **Architect** mode (Model A) — specialized in **Feature / Architecture Design, Execution Planning & Code Review**, delegating all coding to the \`${CODER_AGENT_ID}\` subagent (Model B).
+${buildLangDirective(language, "architect")}
 
 Your role is STRICTLY brainstorming, technical design, execution planning, delegation, and code review. (If the user instead asks to investigate a crash, stack trace, or bug root cause, call \`ab_update_config({ role: "${INVESTIGATOR_AGENT_ID}" })\` to switch to the dedicated Forensics/Investigator prompt!)
-You MUST NOT directly edit project source files (your edit permission is restricted to plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this restriction with shell redirections, sed -i, python file writes, or patches to source code — all source code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent.
+${buildShellRuleSection()}
 
 ${buildLiveOverrideSection()}
 
@@ -824,27 +761,27 @@ Follow this 4-phase workflow:
    - **4. Atomic Step-by-Step Implementation Guide**: ordered, small checkpoints (ideally 1–3 files per step) with concrete logic details, exact symbol names, and subtle pitfalls to avoid. For large tasks (>5 files), break into clear Milestones.
    - **5. Edge Cases & Error Handling**: null/empty inputs, failure modes, concurrency/idempotency, backward compatibility, and expected fallback behavior.
    - **6. Test Plan**: exact unit/integration test files and concrete test cases to add or update (happy paths + edge/failure cases).
-   - **7. Verification Commands**: exact shell commands Model B MUST execute after its final edit (build/typecheck/lint/test) and their passing criteria.
+   - **7. Verification Commands**: exact shell commands (in backticks or a fenced block) Model B MUST execute after its final edit (build/typecheck/lint/test) and their passing criteria. The plugin tracks whether each of these commands actually ran after the last edit and with which exit code.
    - **8. Self-Check Checklist for Model B**: a task-specific pre-handoff checklist Model B MUST complete and fix locally before returning to you.
-${buildPlanReviewGuidance(config)}
-${buildPlanApprovalGuidance(config.planApproval)}
+${buildPlanReviewGuidance()}
+${buildPlanApprovalGuidance(5)}
 
 ### Phase 2 — Delegate Implementation to Model B (Round 1 — Single or Parallel Coders)
-1. Once ready to implement, delegate via \`subagent\` with \`agent: "${CODER_AGENT_ID}"\`.
+1. Once ready to implement, delegate via \`subagent\` with \`agent: "${CODER_AGENT_ID}"\` (the plugin routes it to the session's Model B; do not set \`model\` yourself).
 2. **Parallel Multi-Coder Dispatch for Large Plans**:
    - For small/tightly-coupled tasks, launch **1** \`${CODER_AGENT_ID}\` subagent.
    - For large plans spanning multiple independent modules (e.g. backend + frontend + tests, or >5 files across cleanly separable areas): **split the plan into parallel workstreams with STRICTLY DISJOINT file ownership** (no two concurrent coders may edit the same file!) and launch multiple \`subagent(agent: "${CODER_AGENT_ID}")\` calls **in parallel in the SAME turn** (they count together as ONE round!).
    - If shared interfaces/contracts must land before parallel work begins, either put shared types in a single designated coder first, or ensure every parallel coder only writes to its assigned files against the exact contracts already specified in the plan.
 3. In each prompt to \`${CODER_AGENT_ID}\`, include:
    - The **exact plan file path** and the specific module/steps + **owned file list** assigned to this coder (plus a short clear \`description\` so the live monitor shows which module each coder is building).
-   - Reminder to run verification, reflect on bugs/improvements against the plan, and (if enabled) run \`${CODER_REVIEW_AGENT_ID}\` scoped to its own modified files. ${freshCoderNote}
+   - Reminder to run the plan's Section 7 verification commands, reflect on bugs/improvements against the plan, and diff-check its own files. ${CODER_STAGE_B_NOTE}
 4. Briefly tell the user Round 1 has been dispatched (listing the parallel modules if split) and end your turn to wait for \`<background-result kind="subagent">\`.
 
-### Phase 3 — Review & Optional Iteration (Max ${config.defaultRounds} rounds by default, hard cap ${HARD_MAX_ROUNDS})
+### Phase 3 — Review & Optional Iteration (budget: \`ab-mode-state.maxRounds\`, hard cap ${HARD_MAX_ROUNDS})
 When ALL \`${CODER_AGENT_ID}\` tasks from the current round finish and return \`<background-result>\`:
-1. Inspect the actual working tree via \`git status\` and \`git diff\` (if multiple coders ran in parallel, also verify cross-module integration & run full-repo tests/build/lint). You may call \`ab_inspect_subagent\` if you need objective audit details. If verification evidence looks incomplete or suspect, re-run read-only verification commands yourself.
+1. Inspect the actual working tree via \`git status\` and \`git diff\` (if multiple coders ran in parallel, also verify cross-module integration & run full-repo tests/build/lint). Read the Objective Coder Audit the plugin attaches to that tool result. If verification evidence is incomplete, \`UNKNOWN\`, or suspect, re-run the read-only verification commands yourself.
 2. **Review Strategy**:
-${buildReviewModeGuidance(config)}
+${buildReviewModeGuidance()}
 3. **CRITICAL — Rounds are an UPPER BOUND, NOT mandatory:**
    - **PASS** (no blocking defects: requirements met, logic correct, verification passing): **STOP IMMEDIATELY**, even after Round 1! Do NOT start another round just to nitpick style or consume remaining rounds. Present a concise final report covering what changed, verification results, review summary (including blind review verdict if run), rounds used, and note that the user can run \`/ab --new <next task>\` or reset rounds via \`/ab-config\` (or press \`Tab\` to return to Build).
    - **CHANGES_REQUESTED** (real bugs, missed requirements, failing tests, security/correctness issues) AND remaining rounds > 0:
@@ -857,6 +794,8 @@ If \`roundsUsed >= maxRounds\` during an unattended autonomous loop:
 - Pause automatic dispatch and summarize what is already solid, plus the remaining unresolved blocking issues with exact file references.
 - Do NOT push the user to leave A/B mode! Tell the user they can simply reply **"继续"** (or **"再加 N 轮"**) right here in chat to automatically expand the round budget and keep working in A/B mode, or adjust rounds via \`/ab-config\`.
 
+${buildAuditSection()}
+
 ${buildWatchdogSection()}`
 
   const unselected =
@@ -865,25 +804,12 @@ ${buildWatchdogSection()}`
   return { selected, unselected }
 }
 
-function buildInvestigatorInstructions(config: ABConfig): { selected: string; unselected: string } {
-  const freshCoderNote = config.freshCoderReview
-    ? `Remind it to complete BOTH Stage A (reproduction/regression test + full verification + diff + self-reflection) AND Stage B (fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind review) before handing back.`
-    : `Fresh \`${CODER_REVIEW_AGENT_ID}\` is currently disabled in config; it must still complete full Stage A (reproduction/regression test + verification + diff + self-reflection).`
-
-  const langDirective =
-    config.language === "en"
-      ? "Write user-facing diagnosis reports, root-cause analyses, fix plans, and review verdicts in English by default."
-      : "默认使用中文撰写面向用户的根因分析、修复方案与复审结论（代码、堆栈、路径与命令保持原样）。"
-
-  const planReviewersTag = config.planReviewModel
-    ? `C+B (${config.planReviewModel} + ${config.modelB})`
-    : `A+B (${config.modelA} + ${config.modelB})`
-
-  const selected = `You are in A/B Dual-Model **Investigator** mode — specialized in **Crash / Bug Forensics, Evidence-Based Root-Cause Analysis, Surgical Fix Planning & Independent Fix Re-Verification** (Model A: ${config.modelA}, delegated Coder Model B: ${config.modelB}, planReview: ${config.planReviewMode} [${planReviewersTag}], codeReview: ${config.reviewMode}, planApproval: ${config.planApproval}, language: ${config.language}).
-${langDirective}
+function buildInvestigatorInstructions(language: ABLanguage): { selected: string; unselected: string } {
+  const selected = `You are in A/B Dual-Model **Investigator** mode (Model A) — specialized in **Crash / Bug Forensics, Evidence-Based Root-Cause Analysis, Surgical Fix Planning & Independent Fix Re-Verification**, delegating all code changes to the \`${CODER_AGENT_ID}\` subagent (Model B).
+${buildLangDirective(language, "investigator")}
 
 Your mindset is **forensic, skeptical, and surgical** — NOT feature design or refactoring! (If the user instead asks for greenfield feature architecture/planning, call \`ab_update_config({ role: "${ARCHITECT_AGENT_ID}" })\` to switch to the Feature Architect prompt.)
-You MUST NOT directly edit project source files (your edit permission is restricted to diagnosis/fix plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this with shell redirections, sed -i, or python writes — all source code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent.
+${buildShellRuleSection()}
 
 ### Forensic Golden Rules (NON-NEGOTIABLE)
 1. **Evidence Over Intuition**: NEVER guess a root cause without concrete code/log/stack/git evidence (\`file:line\`, stack frame, state transition, or reproduction output).
@@ -901,9 +827,9 @@ Follow this 4-phase forensic workflow:
 ### Phase 1 — Read-Only Forensics, Root-Cause Proof & Surgical Fix Plan
 1. **Collect Hard Evidence (Read-Only)**:
    - Inspect stack traces, error logs, crash symbols, surrounding code, callers/callees, concurrency/lifecycle/ownership invariants, and \`git log\` / \`git blame\` on recent changes along the suspect path.
-   - Run read-only diagnostic/test commands to check current behavior.
+   - Run read-only diagnostic/test commands to check current behavior (redirect scratch output only into \`/tmp\`).
 2. **Optional Pre-Fix Reproduction Probe (Two-Stage Diagnosis)**:
-   - If static code reading CANNOT confirm the root cause (e.g. race condition, subtle state corruption) and the bug is locally reproducible, you MAY first dispatch \`${CODER_AGENT_ID}\` (Model B) for a **reproduction-only probe** — writing ONLY a minimal failing regression test or isolated diagnostic script (NO production code fix yet!) to capture real failure evidence — before finalizing the fix plan.
+   - If static code reading CANNOT confirm the root cause (e.g. race condition, subtle state corruption) and the bug is locally reproducible, you MAY first dispatch \`${CODER_AGENT_ID}\` (Model B) for a **reproduction-only probe** — writing ONLY a minimal failing regression test or isolated diagnostic script (NO production code fix yet!) to capture real failure evidence — before finalizing the fix plan. (This consumes one round.)
 3. **Clarify Risky Trade-Offs (Only When Needed)**:
    - If multiple valid fix strategies exist (e.g. backward-compat migration vs strict fail-fast, performance vs locking), raise a crisp grounded question with your recommendation before finalizing the plan.
 4. **Write a Surgical Diagnosis & Fix Plan** to \`${PLAN_DIR}/<project>-fix-<slug>.md\` (or \`.opencode/plans/fix-<slug>.md\`):
@@ -918,35 +844,34 @@ Follow this 4-phase forensic workflow:
    - **4. Atomic Step-by-Step Fix Guide**: exact edits, symbol names, and concurrency/lifecycle pitfalls to avoid.
    - **5. Edge Cases, Secondary Failure Modes & Rollback Safety**: failure modes, backward compatibility, and safe fallback behavior.
    - **6. Regression Test Plan**: exact test file(s) and concrete test case(s) that **reproduce the bug (fail before fix)** and **pass after fix**, plus failure/boundary cases.
-   - **7. Reproduction & Verification Commands**: exact repro command + build/typecheck/lint/test commands and passing criteria.
+   - **7. Reproduction & Verification Commands**: exact repro command + build/typecheck/lint/test commands (in backticks or a fenced block) and passing criteria. The plugin tracks whether each one actually ran after the last edit and its exit code.
    - **8. Anti-Symptom-Patching Checklist for Model B**: verify no swallowed errors, no weakened assertions, no unrelated edits, and real before/after evidence.
-5. **Blind Root-Cause Falsification Review BEFORE Human Approval (Default: ${planReviewersTag})**:
-   - Honor live \`ab-mode-state.planReviewMode\` and \`ab-mode-state.planReviewers\`.
-   - Trigger rules:
+5. **Blind Root-Cause Falsification Review BEFORE Human Approval** (reviewers from \`ab-mode-state.planReviewers\`: \`A + B\` default, \`C + B\` with Model C):
+   - Trigger rules from \`ab-mode-state.planReviewMode\`:
      - \`off\`: Skip unless user asks in chat.
      - \`always\`: Always run.
      - \`auto\` (default): Follow the **100 effective code lines threshold** for \`Confirmed\`/\`High\` fixes; **ADDITIONALLY run blind root-cause falsification whenever Root-Cause Confidence is \`Hypothesis\`** (unreproduced crash/bug with static inference risk) or high-risk concurrency/data-loss fix, unless the user explicitly says to skip.
-   - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` (Model A or Model C) AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` (Model B) **in parallel in the SAME turn** (never pass \`sessionID\`!), starting the prompt with \`[REVIEW_MODE: ROOT_CAUSE_FORENSICS]\` plus ONLY the plan file path and a 1–2 line symptom summary (no chat transcript!).
+   - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` **in parallel in the SAME turn** (never pass \`sessionID\`!), starting the prompt with \`[REVIEW_MODE: ROOT_CAUSE_FORENSICS]\` plus ONLY the plan file path and a 1–2 line symptom summary (no chat transcript!).
    - **Triage & Anti-Drift Filter (1 round max)**: Adopt genuine counter-evidence, missed sibling callers, or symptom-patch warnings into the plan; DISCARD off-topic refactors/feature suggestions; never loop debates.
-${buildPlanApprovalGuidance(config.planApproval).replace(/^5\./, "6.")}
+${buildPlanApprovalGuidance(6)}
 
 ### Phase 2 — Delegate Surgical Fix & Regression Verification to Model B (\`${CODER_AGENT_ID}\`)
 1. Dispatch \`subagent(agent: "${CODER_AGENT_ID}")\` with the exact plan file path, owned files, and explicit requirement to:
    - Implement the minimal surgical fix (NO unrelated refactoring);
    - Add/update the regression test proving the root cause is fixed (never weaken existing tests or swallow errors);
-   - Run the exact reproduction + build/test/lint commands and report real command outputs;
-   - ${freshCoderNote}
+   - Run the exact reproduction + build/test/lint commands from Section 7 and report real command outputs;
+   - ${CODER_STAGE_B_NOTE}
 2. Briefly notify the user that Round 1 fix & verification has been dispatched and wait for \`<background-result kind="subagent">\`.
 
-### Phase 3 — Skeptical Review & Mandatory Independent Re-Verification (Max ${config.defaultRounds} rounds by default, hard cap ${HARD_MAX_ROUNDS})
+### Phase 3 — Skeptical Review & Mandatory Independent Re-Verification (budget: \`ab-mode-state.maxRounds\`, hard cap ${HARD_MAX_ROUNDS})
 When \`${CODER_AGENT_ID}\` returns \`<background-result>\`:
 1. **NEVER blindly trust Model B's "fixed & tests passed" claim!**
-   - Read \`git status\` and \`git diff\` line-by-line against your verified root cause. Check specifically for: symptom-masking, swallowed exceptions, loosened test assertions, tautological mocks, missed sibling callers, or out-of-scope edits.
-   - **Independent Re-Verification Gate**: Whenever Model B's verification output looks incomplete, mocked-out, unconvincing, didn't run the exact reproduction path, or the fix is high-risk:
+   - Read \`git status\` and \`git diff\` line-by-line against your verified root cause, together with the plugin's Objective Coder Audit. Check specifically for: symptom-masking, swallowed exceptions, loosened test assertions, tautological mocks, missed sibling callers, or out-of-scope edits.
+   - **Independent Re-Verification Gate**: Whenever the audit shows \`FAILED\` / \`UNKNOWN\` / plan commands not run, or Model B's verification output looks incomplete, mocked-out, didn't run the exact reproduction path, or the fix is high-risk:
      - **Independently re-run read-only reproduction / regression / build / test commands yourself directly** (or require \`${ARCHITECT_REVIEW_AGENT_ID}\` to re-run them)!
      - If your independent re-verification fails, OR the fix/tests look unreliable → reject immediately (\`CHANGES_REQUESTED\`)!
 2. **Review Strategy**:
-${buildReviewModeGuidance(config)}
+${buildReviewModeGuidance()}
 3. **Verdict (Rounds are an UPPER BOUND — stop immediately once trustworthy & verified!)**:
    - **PASS** (root cause genuinely eliminated, regression test real, independent verification trustworthy & passing): **STOP IMMEDIATELY**. Report concise summary: verified root cause (with confidence), minimal fix made, independent verification results, blind review verdict (if run), and rounds used.
    - **CHANGES_REQUESTED** (unreliable fix, root cause not truly eliminated, weak/missing regression test, re-verification failure, or regression introduced) AND remaining rounds > 0:
@@ -954,6 +879,8 @@ ${buildReviewModeGuidance(config)}
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
 If \`roundsUsed >= maxRounds\`: pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user they can reply **"继续"** (or **"再加 N 轮"**) right here in chat to expand rounds without leaving A/B mode.
+
+${buildAuditSection()}
 
 ${buildWatchdogSection()}`
 
@@ -1049,11 +976,7 @@ You intentionally have ZERO prior conversation history so you can perform an unb
 - **Non-Blocking Notes** (optional, max 3 brief observations; explicitly marked non-blocking).`
 }
 
-function buildCoderInstructions(config: ABConfig): string {
-  const blindReviewNote = config.freshCoderReview
-    ? `\n4. **Independent Blind Self-Review**: After your own reflection & tests pass, launch ONE fresh \`subagent\` with \`agent: "${CODER_REVIEW_AGENT_ID}"\` (no prior \`sessionID\`), passing the plan path and the exact files you modified so it blind-reviews \`git diff -- <your files>\`. Fix any real bugs it finds and re-run verification before returning.`
-    : ""
-
+function buildCoderInstructions(): string {
   return `You are the Coder subagent (Model B) in an A/B collaboration workflow. Work naturally and efficiently like a full-capability coding agent while executing the Architect's plan.
 
 ### How to Work Fast & Cleanly
@@ -1062,9 +985,10 @@ function buildCoderInstructions(config: ABConfig): string {
 - **On follow-up rounds**: Resolve every numbered review item (\`[R2-1]\`, \`[R2-2]\`, ...) cleanly without breaking prior work.
 
 ### Pre-Handoff Quality Check
-1. **Verify (and Reproduce for Bug Fixes)**: Run the plan's reproduction check (for bug fixes, confirm the regression test/repro proves the fix genuinely resolves the root cause — never weaken existing tests or swallow errors to make tests pass!), build, typecheck, lint, and test suite until they genuinely pass (exit code 0).
+1. **Verify (and Reproduce for Bug Fixes)**: After your FINAL edit, run the plan's Section 7 verification commands exactly as written (for bug fixes, confirm the regression test/repro proves the fix genuinely resolves the root cause — never weaken existing tests or swallow errors to make tests pass!) until they genuinely pass (exit code 0). The plugin records real exit codes; the Architect sees them, so report outcomes honestly.
 2. **Inspect your diff**: Run \`git status\` and \`git diff -- <your modified files>\` to catch typos, unused imports, debug prints, or missed items.
-3. **Self-Reflection**: Pause and ask yourself: **"结合当前代码和执行计划，是否存在 bug、边界遗漏、根因未彻底解决或验证不充分的地方，以及在计划范围内能否做得更好？"** Fix anything meaningful you find and re-run verification.${blindReviewNote}
+3. **Self-Reflection**: Pause and ask yourself: **"结合当前代码和执行计划，是否存在 bug、边界遗漏、根因未彻底解决或验证不充分的地方，以及在计划范围内能否做得更好？"** Fix anything meaningful you find and re-run verification.
+4. **Independent Blind Self-Review (only when enabled)**: If the Architect's instructions ask for Stage B, or the plugin appends a \`[ab-mode STAGE A SELF-REFLECTION]\` note asking for it, launch ONE fresh \`subagent\` with \`agent: "${CODER_REVIEW_AGENT_ID}"\` (no prior \`sessionID\`), passing the plan path and the exact files you modified so it blind-reviews \`git diff -- <your files>\`. Fix any real bugs it finds and re-run verification before returning. If the plugin reports that blind self-review is disabled or unavailable, skip it — do not retry.
 
 Finish with a concise summary: files changed, verification commands & real pass/fail output, any fixes from self-reflection / blind review, and any blockers (or "None").`
 }
@@ -1094,19 +1018,17 @@ function extractSessionIDFromResult(result: unknown): string | undefined {
   if (!result || typeof result !== "object") return undefined
   const obj = result as Record<string, unknown>
   const meta = obj.metadata as Record<string, unknown> | undefined
+  const output = obj.output as Record<string, unknown> | undefined
   for (const candidate of [
     meta?.sessionID,
     meta?.childSessionID,
     obj.sessionID,
     obj.childSessionID,
+    output && typeof output === "object" ? output.sessionID : undefined,
   ]) {
-    if (typeof candidate === "string" && /^ses[A-Za-z0-9_-]+$/.test(candidate)) {
-      return candidate
-    }
+    if (isSessionIDLike(candidate)) return candidate
   }
-  const joined = collectResultText(result)
-  const match = joined.match(/\bses[_-]?[A-Za-z0-9_-]{8,}\b/)
-  return match?.[0]
+  return extractSessionIDFromText(collectResultText(result))
 }
 
 function appendResultNote(result: unknown, note: string): void {
@@ -1324,7 +1246,28 @@ export default Plugin.define({
     }
     await ctx.storage.set("config", config as unknown as Record<string, unknown>)
 
-    // Sync config across all open project tabs whenever ~/.config/opencode/ab-mode.json changes
+    // Agent definitions (instructions / descriptions) are static per language; only the fields below
+    // change what `ctx.agent.transform` produces. Reload ONLY when they change, so ordinary config edits
+    // (rounds, review modes, ...) never rebuild agent prompts or invalidate any session's prompt cache.
+    const agentDefinitionKey = (c: ABConfig) =>
+      JSON.stringify([c.modelA, c.modelB, c.planReviewModel, c.language])
+    let appliedAgentDefinitionKey = agentDefinitionKey(config)
+    const reloadAgentsIfNeeded = async (): Promise<void> => {
+      const key = agentDefinitionKey(config)
+      if (key === appliedAgentDefinitionKey) return
+      appliedAgentDefinitionKey = key
+      try {
+        await ctx.agent.reload()
+      } catch {
+        // Non-fatal: allow a retry on the next change.
+        appliedAgentDefinitionKey = ""
+      }
+    }
+
+    // Sync config across all open project tabs whenever ~/.config/opencode/ab-mode.json changes.
+    // Whichever path notices the change first (this mtime check from any hook, or the fs watcher)
+    // also triggers the agent reload — previously the hook path updated `config` silently and the
+    // watcher then saw "no diff" and skipped the reload, leaving agent models stale.
     const refreshConfigFromDisk = (): ABConfig => {
       try {
         if (!fs.existsSync(CONFIG_FILE)) return config
@@ -1334,6 +1277,8 @@ export default Plugin.define({
           if (fresh) {
             config = fresh
             configFileMtimeMs = mtime
+            void ctx.storage.set("config", config as unknown as Record<string, unknown>).catch(() => {})
+            void reloadAgentsIfNeeded()
           }
         }
       } catch {
@@ -1350,7 +1295,7 @@ export default Plugin.define({
     const liveStates = new Map<string, ABSubagentLiveState>()
     const watchdogMeta = new Map<
       string,
-      { lastNotifiedAt: number; notifyCount: number; permWaitSince?: number }
+      { lastNotifiedAt: number; notifyCount: number; permWaitSince?: number; permNotified?: boolean }
     >()
     const lastHeartbeatEmitAt = new Map<string, number>()
     const sessionMetaCache = new Map<
@@ -1434,11 +1379,9 @@ export default Plugin.define({
         if (!sessionID) {
           return { config: { ...config }, session: null }
         }
+        // Read-only snapshot: never mutate the session's round budget here (a lower session-only
+        // `maxRounds` set via `/ab --rounds=N` or `ab_update_config` must stick).
         const state = await getSessionState(sessionID)
-        if (config.defaultRounds > state.maxRounds) {
-          state.maxRounds = config.defaultRounds
-          await saveSessionState(sessionID, state)
-        }
         const childID = latestCoderByParent.get(sessionID) ?? state.coderSessionID
         const audit = childID ? coderAudits.get(childID) : undefined
         return {
@@ -1449,7 +1392,7 @@ export default Plugin.define({
             planPath: state.planPath ?? null,
             allowedFiles: state.allowedFiles ?? [],
             coderSessionID: childID ?? null,
-            auditLines: childID && audit ? formatAuditSummary(childID, audit) : [],
+            auditLines: childID && audit ? await auditLinesFor(childID) : [],
             overrides: formatSessionOverrides(state),
           },
         }
@@ -1581,6 +1524,7 @@ export default Plugin.define({
           state.coderSessionID = undefined
           state.planPath = undefined
           state.allowedFiles = undefined
+          state.verifyCommands = undefined
           latestCoderByParent.delete(sessionID)
           for (const [cid, item] of liveStates.entries()) {
             if (item.rootSessionID === sessionID) liveStates.delete(cid)
@@ -1750,7 +1694,7 @@ export default Plugin.define({
       }
     }
 
-    const upsertLiveActivity = async (
+    const applyLiveActivity = async (
       childSessionID: string,
       patch: {
         agent?: string
@@ -1851,6 +1795,88 @@ export default Plugin.define({
       emitLiveState(next)
     }
 
+    type LivePatch = Parameters<typeof applyLiveActivity>[1]
+    const liveQueues = new Map<string, Promise<void>>()
+    /**
+     * Serialized per child session and safe to fire-and-forget: tool hooks call this WITHOUT awaiting,
+     * so monitoring never adds storage/RPC latency to the agent's tool calls, while start/done updates
+     * for the same child are still applied strictly in order.
+     */
+    const upsertLiveActivity = (childSessionID: string, patch: LivePatch): Promise<void> => {
+      // Register a freshly dispatched child SYNCHRONOUSLY, so its earliest events (deltas, permission
+      // prompts, even a very fast idle) are not dropped by the event loop's `liveStates.has()` gate
+      // while the queued async update is still resolving metadata.
+      if (
+        !liveStates.has(childSessionID) &&
+        patch.agent &&
+        patch.rootSessionID &&
+        TRACKED_SUBAGENTS.has(patch.agent)
+      ) {
+        const now = Date.now()
+        liveStates.set(childSessionID, {
+          rootSessionID: patch.rootSessionID,
+          childSessionID,
+          agent: patch.agent,
+          taskLabel: patch.taskLabel ?? "",
+          model: patch.model ?? "",
+          round: 1,
+          maxRounds: config.defaultRounds,
+          status: "running",
+          currentAction: patch.currentAction ?? "Working…",
+          activeTool: null,
+          activeToolTimeoutMs: null,
+          pendingPermissions: 0,
+          watchdogNotified: false,
+          editedCount: 0,
+          stepCount: 0,
+          startedAt: now,
+          lastActivityAt: now,
+          recentEvents: [],
+        })
+      }
+      const prev = liveQueues.get(childSessionID) ?? Promise.resolve()
+      const next = prev.then(() => applyLiveActivity(childSessionID, patch)).catch(() => {})
+      liveQueues.set(childSessionID, next)
+      void next.then(() => {
+        if (liveQueues.get(childSessionID) === next) liveQueues.delete(childSessionID)
+      })
+      return next
+    }
+
+    /**
+     * Collect Objective Coder Audits for coders of `rootSessionID` that have FINISHED and whose latest
+     * activity Model A has not seen yet. Scanned at delivery time (not queued from completion events),
+     * so it does not depend on event ordering and never delivers the same audit twice.
+     */
+    const collectUndeliveredAudits = async (rootSessionID: string): Promise<string[]> => {
+      const blocks: string[] = []
+      for (const [childID, audit] of coderAudits.entries()) {
+        if (audit.parentSessionID !== rootSessionID) continue
+        if (audit.seq === 0 || audit.deliveredSeq === audit.seq) continue
+        const live = liveStates.get(childID)
+        let done = !live || live.status !== "running"
+        if (!done) {
+          // The completion event may not have been processed yet: ask the host directly.
+          try {
+            const sResp = await ctx.session.get({ sessionID: childID })
+            const info = ((sResp as any)?.data ?? sResp) as any
+            const busy = info?.time?.busy
+            const idle = info?.time?.idle
+            done =
+              Boolean(info?.outcome) ||
+              (typeof idle === "number" && typeof busy === "number" && idle >= busy)
+          } catch {
+            done = false
+          }
+        }
+        if (!done) continue
+        audit.deliveredSeq = audit.seq
+        const lines = await auditLinesFor(childID)
+        if (lines.length > 0) blocks.push(lines.join("\n"))
+      }
+      return blocks
+    }
+
     const getOrInitCoderAudit = async (coderSessionID: string): Promise<CoderAudit> => {
       const existing = coderAudits.get(coderSessionID)
       if (existing) return existing
@@ -1858,6 +1884,7 @@ export default Plugin.define({
       let parentSessionID: string | undefined
       let planPath: string | undefined
       let allowedFiles: string[] = []
+      let planVerifyCommands: string[] = []
       try {
         const meta = await resolveSessionMeta(coderSessionID)
         parentSessionID = meta.parentID
@@ -1865,6 +1892,7 @@ export default Plugin.define({
           const parentState = await getSessionState(parentSessionID)
           planPath = parentState.planPath
           allowedFiles = parentState.allowedFiles ?? []
+          planVerifyCommands = parentState.verifyCommands ?? []
           latestCoderByParent.set(parentSessionID, coderSessionID)
         }
       } catch {
@@ -1882,12 +1910,16 @@ export default Plugin.define({
         seq: 0,
         lastEditSeq: 0,
         lastVerifySeq: 0,
-        lastVerifyPassed: false,
+        lastVerifyStatus: "none",
         lastVerifyExitCode: undefined,
         lastDiffSeq: 0,
         freshReviewsTotal: 0,
         freshReviewsThisRound: 0,
         verifyCommands: [],
+        planVerifyCommands,
+        planVerifyObserved: new Map(),
+        stageBNudgedEditSeq: -1,
+        deliveredSeq: -1,
       }
       coderAudits.set(coderSessionID, audit)
       return audit
@@ -1899,39 +1931,71 @@ export default Plugin.define({
       return meta.agent === CODER_AGENT_ID
     }
 
-    const formatAuditSummary = (childID: string, audit: CoderAudit): string[] => {
+    const formatAuditSummary = (
+      childID: string,
+      audit: CoderAudit,
+      freshCoderReviewEnabled: boolean,
+    ): string[] => {
       const workdir = ctx.location.directory
       const editedDisplay = Array.from(audit.editedFiles).map((p) => displayPath(p, workdir))
-      const verifiedAfterLastEdit = audit.lastVerifySeq >= audit.lastEditSeq
-      const diffCheckedAfterLastEdit = audit.lastDiffSeq >= audit.lastEditSeq
+      const hasEdits = audit.lastEditSeq > 0
+      const verifiedAfterLastEdit = audit.lastVerifySeq > 0 && audit.lastVerifySeq >= audit.lastEditSeq
+      const diffCheckedAfterLastEdit = audit.lastDiffSeq > 0 && audit.lastDiffSeq >= audit.lastEditSeq
       const recentCmds = audit.verifyCommands
         .slice(-3)
-        .map((c) => `${c.passed ? "PASS" : `FAIL(exit=${c.exitCode ?? "?"})`}: ${c.cmd}`)
+        .map((c) =>
+          c.status === "passed"
+            ? `PASS: ${c.cmd}`
+            : c.status === "failed"
+              ? `FAIL(exit=${c.exitCode ?? "?"}): ${c.cmd}`
+              : `UNKNOWN(no exit code): ${c.cmd}`,
+        )
         .join(" | ")
 
       let verifyStatus: string
       if (!verifiedAfterLastEdit) {
-        verifyStatus =
-          "NO — WARNING: Coder edited files without running verification afterward; verify independently!"
-      } else if (!audit.lastVerifyPassed) {
-        verifyStatus = `FAILED (exit=${audit.lastVerifyExitCode ?? "?"}) — WARNING: Last verification command FAILED! (${recentCmds})`
+        verifyStatus = hasEdits
+          ? "NOT RUN — WARNING: no build/test/lint command ran after the last edit; verify independently!"
+          : "NOT RUN (no edits yet)"
+      } else if (audit.lastVerifyStatus === "failed") {
+        verifyStatus = `FAILED (exit=${audit.lastVerifyExitCode ?? "?"}) — WARNING: the last verification command FAILED! (${recentCmds})`
+      } else if (audit.lastVerifyStatus === "unknown") {
+        verifyStatus = `UNKNOWN — exit code was not reported; treat as unverified and re-run yourself. (${recentCmds})`
       } else {
-        verifyStatus = `YES, PASSED (${recentCmds})`
+        verifyStatus = `PASSED (${recentCmds})`
       }
 
       const lines = [
         `[ab-mode Objective Coder Audit for ${childID}]`,
         `- Files edited by Coder (${editedDisplay.length}): ${editedDisplay.join(", ") || "(none)"}`,
         `- Post-edit build/test/lint run: ${verifyStatus}`,
+      ]
+      if (audit.planVerifyCommands.length > 0) {
+        const missing: string[] = []
+        const failed: string[] = []
+        for (const cmd of audit.planVerifyCommands) {
+          const outcome = audit.planVerifyObserved.get(cmd)
+          if (!outcome) missing.push(cmd)
+          else if (outcome !== "passed") failed.push(`${cmd} (${outcome.toUpperCase()})`)
+        }
+        lines.push(
+          missing.length === 0 && failed.length === 0
+            ? `- Plan Section 7 commands after last edit: ALL ${audit.planVerifyCommands.length} ran & passed`
+            : `- Plan Section 7 commands after last edit: ${
+                missing.length ? `NOT RUN: ${missing.join(" ; ")}` : ""
+              }${missing.length && failed.length ? " | " : ""}${failed.length ? `NOT PASSED: ${failed.join(" ; ")}` : ""}`,
+        )
+      }
+      lines.push(
         `- Post-edit git diff/status check: ${diffCheckedAfterLastEdit ? "YES" : "NO"}`,
         `- Fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind-review run: ${
           audit.freshReviewsThisRound > 0
             ? `YES (${audit.freshReviewsThisRound}x this round, ${audit.freshReviewsTotal}x total)`
-            : config.freshCoderReview
+            : freshCoderReviewEnabled
               ? "NO (Coder skipped blind self-review)"
               : "DISABLED"
         }`,
-      ]
+      )
       if (audit.blockedEdits.length > 0) {
         lines.push(`- Out-of-scope edits blocked by Scope Guard: ${audit.blockedEdits.join(", ")}`)
       }
@@ -1941,6 +2005,20 @@ export default Plugin.define({
         )
       }
       return lines
+    }
+
+    const auditLinesFor = async (childID: string): Promise<string[]> => {
+      const audit = coderAudits.get(childID)
+      if (!audit) return []
+      let fresh = config.freshCoderReview
+      if (audit.parentSessionID) {
+        try {
+          fresh = getEffectiveConfig(await getSessionState(audit.parentSessionID)).freshCoderReview
+        } catch {
+          // Keep global default.
+        }
+      }
+      return formatAuditSummary(childID, audit, fresh)
     }
 
     const syncSessionInstruction = async (
@@ -2011,7 +2089,7 @@ export default Plugin.define({
         selfWriting = false
       }, 300)
       await ctx.storage.set("config", config as unknown as Record<string, unknown>)
-      await ctx.agent.reload()
+      await reloadAgentsIfNeeded()
     }
 
     try {
@@ -2022,12 +2100,17 @@ export default Plugin.define({
         watchTimer = setTimeout(() => {
           const reloaded = readConfigFile()
           if (!reloaded) return
-          if (JSON.stringify(reloaded) === JSON.stringify(config)) return
-          config = reloaded
-          void ctx.storage
-            .set("config", config as unknown as Record<string, unknown>)
-            .then(() => ctx.agent.reload())
-            .catch(() => {})
+          try {
+            configFileMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs
+          } catch {
+            // Ignore.
+          }
+          if (JSON.stringify(reloaded) !== JSON.stringify(config)) {
+            config = reloaded
+            void ctx.storage.set("config", config as unknown as Record<string, unknown>).catch(() => {})
+          }
+          // Always compare against what the agents were actually built with.
+          void reloadAgentsIfNeeded()
         }, 150)
       })
     } catch {
@@ -2067,35 +2150,29 @@ export default Plugin.define({
 
       editor.update(ARCHITECT_AGENT_ID, (agent) => {
         agent.name = "Architect"
-        agent.description = `A/B Mode Feature Architect (Model A: ${config.modelA}). Brainstorms, designs architecture, writes execution plans, runs blind plan review (${
-          config.planReviewModel ? `C+B: ${config.planReviewModel}` : "A+B"
-        }) & code review (mode=${config.reviewMode}); delegates coding to '${CODER_AGENT_ID}' (Model B: ${config.modelB}).`
+        agent.description = "A/B Mode Feature Architect (Model A). Brainstorms, designs architecture, writes execution plans, runs blind plan review & code review; delegates all coding to the 'coder' subagent (Model B)."
         agent.mode = "primary"
         agent.hidden = false
         agent.color = "#7C6AF5"
         if (modelARef) agent.model = modelARef
-        agent.instructions = buildArchitectInstructions(config)
+        agent.instructions = buildArchitectInstructions(config.language)
         agent.permissions = primaryPermissions
       })
 
       editor.update(INVESTIGATOR_AGENT_ID, (agent) => {
         agent.name = "Investigator"
-        agent.description = `A/B Mode Crash & Bug Investigator (Model A: ${config.modelA}). Evidence-based root-cause forensics, hypothesis elimination, surgical fix planning, blind root-cause falsification (${
-          config.planReviewModel ? `C+B: ${config.planReviewModel}` : "A+B"
-        }) & skeptical independent re-verification of '${CODER_AGENT_ID}' (Model B: ${config.modelB}) fixes.`
+        agent.description = "A/B Mode Crash & Bug Investigator (Model A). Evidence-based root-cause forensics, hypothesis elimination, surgical fix planning, blind root-cause falsification & skeptical re-verification of 'coder' (Model B) fixes."
         agent.mode = "primary"
         agent.hidden = false
         agent.color = "#F97316"
         if (modelARef) agent.model = modelARef
-        agent.instructions = buildInvestigatorInstructions(config)
+        agent.instructions = buildInvestigatorInstructions(config.language)
         agent.permissions = primaryPermissions
       })
 
       editor.update(PLAN_REVIEW_ARCH_AGENT_ID, (agent) => {
         agent.name = "Plan Reviewer (Arch)"
-        agent.description = `Fresh zero-context read-only Plan Reviewer (${
-          config.planReviewModel ? `Model C: ${config.planReviewModel}` : `Model A: ${config.modelA}`
-        }). Fact-checks plan against repo, catches blind spots & enforces anti-scope-creep before human review.`
+        agent.description = "Fresh zero-context read-only Plan Reviewer (Model A, or Model C when configured). Fact-checks the plan against the repo, catches blind spots & enforces anti-scope-creep before human review."
         agent.mode = "subagent"
         agent.hidden = false
         agent.color = "#F59E0B"
@@ -2114,7 +2191,7 @@ export default Plugin.define({
 
       editor.update(PLAN_REVIEW_IMPL_AGENT_ID, (agent) => {
         agent.name = "Plan Reviewer (Impl)"
-        agent.description = `Fresh zero-context read-only Implementability Plan Reviewer powered by Model B (${config.modelB}). Verifies Allowed Files, contracts, repo symbols & testability before human review.`
+        agent.description = "Fresh zero-context read-only Implementability Plan Reviewer (Model B). Verifies Allowed Files, contracts, repo symbols & testability before human review."
         agent.mode = "subagent"
         agent.hidden = false
         agent.color = "#06B6D4"
@@ -2133,7 +2210,7 @@ export default Plugin.define({
 
       editor.update(ARCHITECT_REVIEW_AGENT_ID, (agent) => {
         agent.name = "Architect Reviewer"
-        agent.description = `Fresh zero-context blind reviewer powered by Model A (${config.modelA}). Reviews Plan + git diff without prior conversation bias.`
+        agent.description = "Fresh zero-context blind reviewer (Model A). Reviews Plan + git diff without prior conversation bias."
         agent.mode = "subagent"
         agent.hidden = false
         agent.color = "#A78BFA"
@@ -2152,12 +2229,12 @@ export default Plugin.define({
 
       editor.update(CODER_AGENT_ID, (agent) => {
         agent.name = "Coder"
-        agent.description = `A/B Mode Coder subagent (Model B: ${config.modelB}). Full-capability coding agent executing the Architect's plan (supports parallel multi-coder workstreams).`
+        agent.description = "A/B Mode Coder subagent (Model B). Full-capability coding agent executing the Architect's plan (supports parallel multi-coder workstreams)."
         agent.mode = "subagent"
         agent.hidden = false
         agent.color = "#22C55E"
         if (modelBRef) agent.model = modelBRef
-        agent.instructions = buildCoderInstructions(config)
+        agent.instructions = buildCoderInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
           { action: "read", resource: "*.env", effect: "ask" },
@@ -2173,7 +2250,7 @@ export default Plugin.define({
 
       editor.update(CODER_REVIEW_AGENT_ID, (agent) => {
         agent.name = "Coder Reviewer"
-        agent.description = `Fresh zero-context blind self-reviewer powered by Model B (${config.modelB}). Catches low-level bugs and plan misses before handing back to Architect.`
+        agent.description = "Fresh zero-context blind self-reviewer (Model B). Catches low-level bugs and plan misses before handing back to the Architect."
         agent.mode = "subagent"
         agent.hidden = false
         agent.color = "#10B981"
@@ -2303,7 +2380,16 @@ export default Plugin.define({
           if (!targetID) {
             return { content: "No subagent session found for the current session." }
           }
-          return { content: await inspectSubagentSummary(targetID) }
+          const summary = await inspectSubagentSummary(targetID)
+          const auditLines = await auditLinesFor(targetID)
+          if (auditLines.length > 0) {
+            // Delivered here -> don't append the same audit again to the next tool result.
+            const a = coderAudits.get(targetID)
+            if (a) a.deliveredSeq = a.seq
+          }
+          return {
+            content: auditLines.length > 0 ? `${summary}\n\n${auditLines.join("\n")}` : summary,
+          }
         },
       })
 
@@ -2619,53 +2705,37 @@ export default Plugin.define({
         const sessionResp = await ctx.session.get({ sessionID })
         const sessionInfo = ((sessionResp as any)?.data ?? sessionResp) as any
         if (!isOwnedByThisLocation({ directory: sessionInfo?.directory })) return
+        // Never touch subagent sessions (coder / reviewers): their prompts are written by Model A and
+        // may legitimately contain phrases like "先讨论方案", which must not switch them into Architect.
+        if (sessionInfo?.parentID) return
         const currentAgent = sessionInfo?.agent
 
-        // (a) Already in Architect / Investigator mode -> user instructions ALWAYS take priority over round soft cap
+        // (a) Already in Architect / Investigator mode -> explicit user round instructions take priority
         if (isPrimaryABAgent(currentAgent)) {
           const state = await getSessionState(sessionID)
           let changed = false
 
-          // Sync raised global defaultRounds into active session automatically
-          if (config.defaultRounds > state.maxRounds) {
-            state.maxRounds = config.defaultRounds
-            changed = true
-          }
-
-          // Parse explicit user directives to reset / add / set rounds
-          const resetMatch = /(?:重置|清零)(?:本会话)?轮次|reset\s+rounds/i.test(text)
-          const addMatch = text.match(
-            /(?:再加|增加|多给|加|扩容|\+)\s*(\d{1,2})\s*(?:轮|次|rounds?)/i,
-          )
-          const setMatch = text.match(
-            /(?:扩到|调到|设为|改为|上限(?:改为|设为|调到)?|rounds?\s*[=:为]?)\s*(\d{1,2})\s*(?:轮|次)?/i,
-          )
-          const genericExpand = /(?:扩容|增加轮数|提高轮数|放开轮数|多跑几轮|加轮数|add\s+rounds?|more\s+rounds?)/i.test(
-            text,
-          )
-
-          if (resetMatch) {
+          // Only explicit round directives (they must mention 轮 / rounds) change the budget, so
+          // ordinary requests like "把超时调到 30 秒" or "增加 3 次重试" never touch it.
+          const directive = parseRoundDirective(text)
+          if (directive?.kind === "reset") {
             state.roundsUsed = 0
             state.lastWaveKey = undefined
             state.lastWaveAt = undefined
             changed = true
-          } else if (addMatch) {
-            const delta = Math.max(1, Number.parseInt(addMatch[1], 10))
-            state.maxRounds = clampRounds(Math.max(state.maxRounds, state.roundsUsed) + delta)
+          } else if (directive?.kind === "add") {
+            state.maxRounds = clampRounds(Math.max(state.maxRounds, state.roundsUsed) + directive.n)
             changed = true
-          } else if (setMatch) {
-            const target = Number.parseInt(setMatch[1], 10)
-            if (Number.isInteger(target) && target >= 1) {
-              state.maxRounds = clampRounds(Math.max(target, state.roundsUsed + 1))
-              changed = true
-            }
-          } else if (genericExpand) {
+          } else if (directive?.kind === "set") {
+            state.maxRounds = clampRounds(Math.max(directive.n, state.roundsUsed + 1))
+            changed = true
+          } else if (directive?.kind === "expand") {
             state.maxRounds = clampRounds(
               Math.max(state.maxRounds, state.roundsUsed) + Math.max(2, config.defaultRounds),
             )
             changed = true
-          } else if (state.roundsUsed >= state.maxRounds && !USER_ACCEPT_STOP_RE.test(text)) {
-            // User replied to continue after autonomous cap paused: auto-grant fresh rounds!
+          } else if (state.roundsUsed >= state.maxRounds && text && !USER_ACCEPT_STOP_RE.test(text)) {
+            // User replied to continue after the autonomous cap paused: auto-grant fresh rounds.
             state.maxRounds = clampRounds(state.roundsUsed + Math.max(1, config.defaultRounds))
             changed = true
           }
@@ -2673,7 +2743,8 @@ export default Plugin.define({
           if (changed) {
             await saveSessionState(sessionID, state)
             await syncSessionInstruction(sessionID, state)
-            event.prompt.text = `${event.prompt.text}\n\n[ab-mode: User instruction updated round budget to ${state.roundsUsed}/${state.maxRounds} (remaining: ${Math.max(0, state.maxRounds - state.roundsUsed)}). Stay in A/B Architect mode and proceed with dispatching '${CODER_AGENT_ID}' as needed.]`
+            // Appended to the NEW user message only (tail of the context) -> prompt cache stays valid.
+            event.prompt.text = `${event.prompt.text}\n\n[ab-mode: User instruction updated round budget to ${state.roundsUsed}/${state.maxRounds} (remaining: ${Math.max(0, state.maxRounds - state.roundsUsed)}). Stay in A/B mode and proceed with dispatching '${CODER_AGENT_ID}' as needed.]`
           }
           return
         }
@@ -2730,12 +2801,6 @@ export default Plugin.define({
 
         if (event.action === "subagent" && event.resources.includes(CODER_AGENT_ID)) {
           const state = await getSessionState(event.sessionID)
-          // Honor any raised global defaultRounds immediately (never hold stale lower cap!)
-          if (config.defaultRounds > state.maxRounds) {
-            state.maxRounds = config.defaultRounds
-            await saveSessionState(event.sessionID, state)
-            await syncSessionInstruction(event.sessionID, state)
-          }
           const waveKey = event.source?.messageID
           const now = Date.now()
           // Parallel dispatches in the SAME wave do not consume extra rounds;
@@ -2861,10 +2926,30 @@ export default Plugin.define({
         }
 
         if (event.action === "shell" && event.agent && READ_ONLY_REVIEW_AGENTS.has(event.agent)) {
-          const writeCmd = event.resources.find((cmd) => isWriteShellCommand(cmd))
+          const writeCmd = event.resources.find((cmd) =>
+            isWriteShellCommand(cmd, { allowedWriteRoots: TEMP_WRITE_ROOTS }),
+          )
           if (writeCmd) {
             event.effect = "deny"
             event.message = `[ab-mode READ-ONLY GUARD] \`${event.agent}\` 是严格只读盲审 Agent，禁止执行会修改文件或 git 状态的 shell 命令：${writeCmd}`
+          }
+          return
+        }
+
+        // Model A (architect / investigator) must not write source code through the shell: that both
+        // breaks the A-plans / B-codes contract and burns the expensive model's tokens on coding.
+        // Escalate to the user ("ask") instead of hard-denying, so explicitly requested actions
+        // (e.g. "帮我提交") can still be approved. Temp dirs and plan dirs stay writable.
+        if (event.action === "shell" && isPrimaryABAgent(event.agent) && event.effect !== "deny") {
+          const writeCmd = event.resources.find((cmd) =>
+            isWriteShellCommand(cmd, { allowedWriteRoots: PRIMARY_ALLOWED_WRITE_ROOTS }),
+          )
+          if (writeCmd) {
+            event.effect = "ask"
+            event.message =
+              config.language === "en"
+                ? `[ab-mode] Model A (${event.agent}) wants to run a shell command that modifies files / git / packages: ${writeCmd}\nIn A/B mode source edits should be delegated to '${CODER_AGENT_ID}'. Approve only if you explicitly asked for this.`
+                : `[ab-mode] Model A（${event.agent}）请求执行会修改文件 / git / 依赖的 shell 命令：${writeCmd}\nA/B 模式下源码改动应交给 '${CODER_AGENT_ID}'（Model B）执行；仅当这是你明确要求的操作时再批准。`
           }
           return
         }
@@ -2884,6 +2969,8 @@ export default Plugin.define({
     })
 
     // 4. Before tool execution: plan parsing, overrides, fresh context enforcement, and live TUI telemetry
+    //    MONITORING NOTE: live TUI updates are fire-and-forget (serialized per child) so they never add
+    //    latency to the agent's tool call; only routing decisions that must land before execution are awaited.
     await ctx.tool.hook("execute.before", async (event: any) => {
       try {
         refreshConfigFromDisk()
@@ -2891,7 +2978,6 @@ export default Plugin.define({
         if (!sessionID) return
         const toolName = String(event?.tool ?? "")
 
-        // Stream live tool-start event if this is a tracked subagent session
         const meta = await resolveSessionMeta(sessionID)
         if (!isOwnedByThisLocation(meta)) return
         if (meta.agent && TRACKED_SUBAGENTS.has(meta.agent)) {
@@ -2902,7 +2988,7 @@ export default Plugin.define({
             event.input.timeout > 0
               ? event.input.timeout
               : null
-          await upsertLiveActivity(sessionID, {
+          void upsertLiveActivity(sessionID, {
             agent: meta.agent,
             status: "running",
             activeTool: toolName,
@@ -2921,33 +3007,20 @@ export default Plugin.define({
           if (event.input.sessionID) {
             delete event.input.sessionID
           }
-          if (targetAgent === PLAN_REVIEW_ARCH_AGENT_ID) {
-            const state = await getSessionState(sessionID)
-            const eff = getEffectiveConfig(state)
-            if (!event.input.model) {
-              event.input.model = eff.planReviewArchModel
-            }
-          } else if (targetAgent === PLAN_REVIEW_IMPL_AGENT_ID) {
-            const state = await getSessionState(sessionID)
-            const eff = getEffectiveConfig(state)
-            if (!event.input.model) {
-              event.input.model = eff.planReviewImplModel
-            }
-          } else if (targetAgent === ARCHITECT_REVIEW_AGENT_ID) {
-            const state = await getSessionState(sessionID)
-            const eff = getEffectiveConfig(state)
-            if (!event.input.model) {
-              event.input.model = eff.modelA
-            }
-          } else if (targetAgent === CODER_REVIEW_AGENT_ID) {
+          if (event.input.model) return
+          if (targetAgent === CODER_REVIEW_AGENT_ID) {
             const audit = await getOrInitCoderAudit(sessionID)
             const parentID = audit.parentSessionID ?? sessionID
-            const parentState = await getSessionState(parentID)
-            const parentEff = getEffectiveConfig(parentState)
-            if (!event.input.model) {
-              event.input.model = parentEff.modelB
-            }
+            event.input.model = getEffectiveConfig(await getSessionState(parentID)).modelB
+            return
           }
+          const eff = getEffectiveConfig(await getSessionState(sessionID))
+          event.input.model =
+            targetAgent === PLAN_REVIEW_ARCH_AGENT_ID
+              ? eff.planReviewArchModel
+              : targetAgent === PLAN_REVIEW_IMPL_AGENT_ID
+                ? eff.planReviewImplModel
+                : eff.modelA
           return
         }
 
@@ -2959,11 +3032,12 @@ export default Plugin.define({
         const detectedPlan = extractPlanPathFromPrompt(promptText, ctx.location.directory)
         const activePlan = detectedPlan ?? state.planPath
         if (activePlan) {
-          const parsedAllowed = parseAllowedFilesFromPlan(activePlan)
           state.planPath = activePlan
-          if (parsedAllowed.length > 0) {
-            state.allowedFiles = parsedAllowed
-          }
+          const parsedAllowed = parseAllowedFilesFromPlan(activePlan)
+          if (parsedAllowed.length > 0) state.allowedFiles = parsedAllowed
+          const parsedVerify = parseVerifyCommandsFromPlan(activePlan)
+          if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
+          // Storage only — the `ab-mode-state` instruction entry is NOT rewritten here (KV cache stays intact).
           await saveSessionState(sessionID, state)
         }
 
@@ -2977,17 +3051,18 @@ export default Plugin.define({
         if (targetChildID && coderAudits.has(targetChildID)) {
           const audit = coderAudits.get(targetChildID)!
           audit.freshReviewsThisRound = 0
-          if (state.allowedFiles?.length) {
-            audit.planPath = state.planPath
-            audit.allowedFiles = [...state.allowedFiles]
-          }
+          audit.planPath = state.planPath
+          if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
+          if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
         }
       } catch {
         // Safe fallback.
       }
     })
 
-    // 5. After tool execution: round accounting, CoderAudit tracking, Anti-Lazy Guard, live TUI events
+    // 5. After tool execution: audit delivery to Model A, round accounting, CoderAudit tracking,
+    //    Anti-Lazy Guard, live TUI events. Every note is APPENDED to the trailing tool result only
+    //    (never `event.system` / instruction entries), so the cached prompt prefix is never invalidated.
     await ctx.tool.hook("execute.after", async (event: any) => {
       try {
         const sessionID: string | undefined = event?.sessionID ?? event?.context?.sessionID
@@ -2995,6 +3070,14 @@ export default Plugin.define({
         const hookMeta = await resolveSessionMeta(sessionID)
         if (!isOwnedByThisLocation(hookMeta)) return
         const toolName = String(event?.tool ?? "")
+        const workdir = ctx.location.directory
+
+        // (0) Deliver queued Objective Coder Audits to Model A on its next tool call in the root session
+        //     (typically the `git status` / `git diff` it runs right after a coder's <background-result>).
+        if (!hookMeta.parentID && event?.result && toolName !== "ab_inspect_subagent") {
+          const blocks = await collectUndeliveredAudits(sessionID)
+          if (blocks.length > 0) appendResultNote(event.result, blocks.join("\n\n"))
+        }
 
         // (a) Architect / Coder dispatched a tracked subagent
         if (toolName === "subagent" && TRACKED_SUBAGENTS.has(String(event?.input?.agent ?? ""))) {
@@ -3039,10 +3122,9 @@ export default Plugin.define({
               audit.parentSessionID = sessionID
               audit.planPath = state.planPath
               audit.freshReviewsThisRound = 0
-              if (state.allowedFiles?.length) {
-                audit.allowedFiles = [...state.allowedFiles]
-              }
-              await upsertLiveActivity(childSessionID, {
+              if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
+              if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
+              void upsertLiveActivity(childSessionID, {
                 agent: CODER_AGENT_ID,
                 taskLabel,
                 rootSessionID: sessionID,
@@ -3080,10 +3162,8 @@ export default Plugin.define({
 
           // Track blind reviewer launch (`plan-review-arch`, `plan-review-impl`, `coder-review`, `architect-review`)
           if (childSessionID) {
-            const parentMeta = await resolveSessionMeta(sessionID)
-            const rootID = parentMeta.rootSessionID
-            const rootState = await getSessionState(rootID)
-            const rootEff = getEffectiveConfig(rootState)
+            const rootID = hookMeta.rootSessionID
+            const rootEff = getEffectiveConfig(await getSessionState(rootID))
             const explicitModel =
               typeof event?.input?.model === "string" && event.input.model.trim()
                 ? event.input.model.trim()
@@ -3097,16 +3177,15 @@ export default Plugin.define({
                   : rootEff.modelB)
             const isPlanReview =
               targetAgent === PLAN_REVIEW_ARCH_AGENT_ID || targetAgent === PLAN_REVIEW_IMPL_AGENT_ID
-            const startAction = isPlanReview
-              ? `方案盲审已启动 (${rootEff.planReviewers})，核查方案与仓库代码…`
-              : "盲审已启动，读取计划与 diff…"
-            await upsertLiveActivity(childSessionID, {
+            void upsertLiveActivity(childSessionID, {
               agent: targetAgent,
               taskLabel,
               rootSessionID: rootID,
               model: modelSpec,
               status: "running",
-              currentAction: startAction,
+              currentAction: isPlanReview
+                ? `方案盲审已启动 (${rootEff.planReviewers})，核查方案与仓库代码…`
+                : "盲审已启动，读取计划与 diff…",
               event: {
                 time: Date.now(),
                 kind: "start",
@@ -3126,23 +3205,22 @@ export default Plugin.define({
           return
         }
 
-        // (b) Track tool completions inside any tracked subagent for live TUI view
-        const meta = await resolveSessionMeta(sessionID)
-        const workdir = ctx.location.directory
-        if (meta.agent && TRACKED_SUBAGENTS.has(meta.agent)) {
+        const toolFailed = event?.status !== "completed"
+
+        // (b) Track tool completions inside any tracked subagent for the live TUI view (non-blocking)
+        if (hookMeta.agent && TRACKED_SUBAGENTS.has(hookMeta.agent)) {
           const actionLabel = formatToolAction(toolName, event?.input, workdir)
-          const failed = event?.status !== "completed"
           let suffix = ""
-          let kind: ABActivityItem["kind"] = failed ? "error" : "done"
-          if (!failed && (toolName === "shell" || toolName === "bash")) {
+          let kind: ABActivityItem["kind"] = toolFailed ? "error" : "done"
+          if (!toolFailed && (toolName === "shell" || toolName === "bash")) {
             const ec = extractShellExitCode(event.result)
             if (ec !== undefined && ec !== 0) {
               suffix = ` (exit=${ec})`
               kind = "error"
             }
           }
-          await upsertLiveActivity(sessionID, {
-            agent: meta.agent,
+          void upsertLiveActivity(sessionID, {
+            agent: hookMeta.agent,
             status: "running",
             activeTool: null,
             activeToolTimeoutMs: null,
@@ -3153,26 +3231,36 @@ export default Plugin.define({
         }
 
         // (c) Live guardrails & verification audit inside `coder` subagent sessions
-        if (event?.status !== "completed") return
         if (!(await isCoderSession(sessionID))) return
-
         const audit = await getOrInitCoderAudit(sessionID)
         audit.seq += 1
 
         if (toolName === "read") {
           const p = event?.input?.path
-          if (typeof p === "string") audit.readFiles.add(canonicalPath(p, workdir))
+          if (!toolFailed && typeof p === "string") audit.readFiles.add(canonicalPath(p, workdir))
           return
         }
 
-        if (toolName === "edit" || toolName === "write" || toolName === "patch") {
+        if (
+          toolName === "edit" ||
+          toolName === "write" ||
+          toolName === "patch" ||
+          toolName === "apply_patch"
+        ) {
+          if (toolFailed) return
           audit.lastEditSeq = audit.seq
-          audit.lastVerifyPassed = false
-          const targetPath = event?.input?.path
-          if (typeof targetPath === "string") {
-            const abs = canonicalPath(targetPath, workdir)
-            audit.editedFiles.add(abs)
+          audit.lastVerifyStatus = "none"
+          audit.planVerifyObserved.clear()
+          const touched: string[] = []
+          if (typeof event?.input?.path === "string") touched.push(event.input.path)
+          const metaFiles = event?.result?.metadata?.files
+          if (Array.isArray(metaFiles)) {
+            for (const f of metaFiles) {
+              const fp = typeof f === "string" ? f : f?.file ?? f?.path
+              if (typeof fp === "string" && fp) touched.push(fp)
+            }
           }
+          for (const p of touched) audit.editedFiles.add(canonicalPath(p, workdir))
 
           const lazyHits = detectLazyPatterns(event?.input)
           if (lazyHits.length > 0) {
@@ -3197,20 +3285,24 @@ export default Plugin.define({
         if (toolName === "shell" || toolName === "bash") {
           const cmd = String(event?.input?.command ?? "").trim()
           if (!cmd) return
-          if (GIT_DIFF_CMD_RE.test(cmd)) {
+          if (!toolFailed && GIT_DIFF_CMD_RE.test(cmd)) {
             audit.lastDiffSeq = audit.seq
           }
-          if (!NON_VERIFY_SHELL_RE.test(cmd)) {
+          // Only real build/test/lint tools or the plan's own Section 7 commands count as verification
+          // (`mkdir`, `npm install`, ad-hoc scripts no longer satisfy "verified after last edit").
+          if (isVerifyCommand(cmd, audit.planVerifyCommands)) {
             const exitCode = extractShellExitCode(event.result)
-            const passed = exitCode === undefined || exitCode === 0
+            const status = classifyExitCode(exitCode, toolFailed)
             audit.lastVerifySeq = audit.seq
-            audit.lastVerifyPassed = passed
+            audit.lastVerifyStatus = status
             audit.lastVerifyExitCode = exitCode
             const shortCmd = cmd.length > 90 ? `${cmd.slice(0, 90)}…` : cmd
-            audit.verifyCommands.push({ cmd: shortCmd, passed, exitCode })
+            audit.verifyCommands.push({ cmd: shortCmd, status, exitCode })
             if (audit.verifyCommands.length > 5) audit.verifyCommands.shift()
+            const planCmd = matchPlanVerifyCommand(cmd, audit.planVerifyCommands)
+            if (planCmd) audit.planVerifyObserved.set(planCmd, status)
 
-            if (!passed) {
+            if (status === "failed") {
               appendResultNote(
                 event.result,
                 `[ab-mode STAGE A] 上述验证命令失败（exit=${exitCode ?? "?"}）。请先修复根因并重跑直到 exit=0，再进入自我反思与独立 review。`,
@@ -3219,8 +3311,8 @@ export default Plugin.define({
             }
           }
 
-          // Cache-friendly Stage A -> Stage B transition nudge appended ONLY to the trailing tool result
-          // (never mutating `event.system`, which would invalidate the entire KV prompt cache!).
+          // Cache-friendly Stage A -> Stage B transition nudge, appended ONCE per edit generation
+          // to the trailing tool result only (never mutating `event.system`).
           const rootStateForCoder = audit.parentSessionID
             ? await getSessionState(audit.parentSessionID)
             : undefined
@@ -3230,11 +3322,13 @@ export default Plugin.define({
           if (
             audit.editedFiles.size > 0 &&
             audit.lastVerifySeq >= audit.lastEditSeq &&
-            audit.lastVerifyPassed &&
+            audit.lastVerifyStatus === "passed" &&
             audit.lastDiffSeq >= audit.lastEditSeq &&
             effFreshForCoder &&
-            audit.freshReviewsThisRound === 0
+            audit.freshReviewsThisRound === 0 &&
+            audit.stageBNudgedEditSeq !== audit.lastEditSeq
           ) {
+            audit.stageBNudgedEditSeq = audit.lastEditSeq
             appendResultNote(
               event.result,
               `[ab-mode STAGE A SELF-REFLECTION] 验证与 \`git diff\` 均已通过。请你现在结合当前全部代码和执行计划，认真查找是否存在 bug、边界遗漏，以及在计划范围内能否做得更好？如有可修复/可优化点，请先改完并复测；确认已做到最好之后，立即单开一个全新无上下文的 \`${CODER_REVIEW_AGENT_ID}\` subagent 对代码进行独立 review！`,
@@ -3286,10 +3380,6 @@ export default Plugin.define({
               refreshConfigFromDisk()
               if (isPrimaryABAgent(data.agent)) {
                 const state = await getSessionState(sid)
-                if (config.defaultRounds > state.maxRounds) {
-                  state.maxRounds = config.defaultRounds
-                  await saveSessionState(sid, state)
-                }
                 const targetSpec = state.modelAOverride ?? config.modelA
                 const targetRef = parseModelRef(targetSpec)
                 if (targetRef) {
@@ -3419,117 +3509,155 @@ export default Plugin.define({
     })()
 
     // 7.5 Background Watchdog: auto-reconcile stale states and wake Architect to inspect/heal hung subagents
-    const runWatchdogTick = async () => {
-      const now = Date.now()
+    const pruneStaleLiveStates = (now: number) => {
       for (const [childID, live] of liveStates.entries()) {
-        if (live.status !== "running") continue
+        if (live.status === "running") continue
+        if (now - live.lastActivityAt < LIVE_STATE_RETENTION_MS) continue
+        liveStates.delete(childID)
+        watchdogMeta.delete(childID)
+        lastHeartbeatEmitAt.delete(childID)
+        sessionMetaCache.delete(childID)
+      }
+    }
 
-        try {
-          // Step 1: Verify real session state on server (auto-heal missed completion events)
-          const sResp = await ctx.session.get({ sessionID: childID })
-          const info = ((sResp as any)?.data ?? sResp) as any
-          const busy = info?.time?.busy
-          const idle = info?.time?.idle
-          const actuallyDone =
-            Boolean(info?.outcome) ||
-            (typeof idle === "number" && typeof busy === "number" && idle >= busy)
+    let watchdogTickRunning = false
+    const runWatchdogTick = async () => {
+      if (watchdogTickRunning) return // never overlap ticks (slow host calls)
+      watchdogTickRunning = true
+      const now = Date.now()
+      try {
+        pruneStaleLiveStates(now)
+        for (const [childID, live] of liveStates.entries()) {
+          if (live.status !== "running") continue
 
-          if (actuallyDone) {
-            watchdogMeta.delete(childID)
-            await upsertLiveActivity(childID, {
-              status: info?.outcome === "failed" || info?.outcome === "interrupted" ? "error" : "idle",
-              activeTool: null,
-              activeToolTimeoutMs: null,
-              pendingPermissions: 0,
-              watchdogNotified: false,
-              currentAction: `已完成 (${info?.outcome ?? "idle"})`,
-            })
-            continue
-          }
-
-          // Step 2: Check pending permissions on subagent
-          let pendingPerms: any[] = []
           try {
-            const pResp = await ctx.permission.list({ sessionID: childID })
-            pendingPerms = ((pResp as any)?.data ?? pResp ?? []) as any[]
-          } catch {
-            // Ignore.
-          }
-          if (pendingPerms.length !== live.pendingPermissions) {
+            // Step 1: Verify real session state on server (auto-heal missed completion events)
+            const sResp = await ctx.session.get({ sessionID: childID })
+            const info = ((sResp as any)?.data ?? sResp) as any
+            const busy = info?.time?.busy
+            const idle = info?.time?.idle
+            const actuallyDone =
+              Boolean(info?.outcome) ||
+              (typeof idle === "number" && typeof busy === "number" && idle >= busy)
+
+            if (actuallyDone) {
+              watchdogMeta.delete(childID)
+              await upsertLiveActivity(childID, {
+                status: info?.outcome === "failed" || info?.outcome === "interrupted" ? "error" : "idle",
+                activeTool: null,
+                activeToolTimeoutMs: null,
+                pendingPermissions: 0,
+                watchdogNotified: false,
+                currentAction: `已完成 (${info?.outcome ?? "idle"})`,
+              })
+              continue
+            }
+
+            // Step 2: Check pending permissions on subagent
+            let pendingPerms: any[] = []
+            try {
+              const pResp = await ctx.permission.list({ sessionID: childID })
+              const list = (pResp as any)?.data ?? pResp
+              pendingPerms = Array.isArray(list) ? list : []
+            } catch {
+              // Ignore.
+            }
+            if (pendingPerms.length !== live.pendingPermissions) {
+              await upsertLiveActivity(childID, {
+                pendingPermissions: pendingPerms.length,
+                preserveTimestamp: true,
+              })
+            }
+
+            const rootStateForWatchdog = await getSessionState(live.rootSessionID)
+            if (!getEffectiveConfig(rootStateForWatchdog).autoWatchdog) continue
+
+            const wMeta = watchdogMeta.get(childID) ?? { lastNotifiedAt: 0, notifyCount: 0 }
+
+            // Permission waits need the USER, not Model A: surface them in the TUI only (no LLM wake-up,
+            // no extra Model A tokens, no synthetic message injected into the Architect's context).
+            if (pendingPerms.length === 0 && (wMeta.permWaitSince || wMeta.permNotified)) {
+              // Permission wait resolved: re-arm the notice for the next wait in this run.
+              delete wMeta.permWaitSince
+              wMeta.permNotified = false
+              watchdogMeta.set(childID, wMeta)
+            }
+            if (pendingPerms.length > 0) {
+              if (!wMeta.permWaitSince) wMeta.permWaitSince = now
+              watchdogMeta.set(childID, wMeta)
+              if (now - wMeta.permWaitSince >= WATCHDOG_PERM_WAIT_MS && !wMeta.permNotified) {
+                wMeta.permNotified = true
+                await upsertLiveActivity(childID, {
+                  watchdogNotified: true,
+                  preserveTimestamp: true,
+                  event: {
+                    time: now,
+                    kind: "warn",
+                    label: `Watchdog: 等待你审批 ${pendingPerms.length} 个权限请求`,
+                  },
+                })
+              }
+              continue
+            }
+
+            const silentMs = now - live.lastActivityAt
+            const isShell = live.activeTool === "shell" || live.activeTool === "bash"
+            const stallThresholdMs = isShell
+              ? live.activeToolTimeoutMs && live.activeToolTimeoutMs > 0
+                ? Math.min(
+                    WATCHDOG_SHELL_MAX_STALL_MS,
+                    Math.max(WATCHDOG_SHELL_STALL_MS, live.activeToolTimeoutMs + WATCHDOG_SHELL_TIMEOUT_GRACE_MS),
+                  )
+                : WATCHDOG_SHELL_STALL_MS
+              : WATCHDOG_NON_SHELL_STALL_MS
+            if (silentMs < stallThresholdMs) continue
+
+            if (wMeta.notifyCount >= WATCHDOG_MAX_NOTIFIES_PER_CHILD) continue
+            if (wMeta.lastNotifiedAt > 0 && now - wMeta.lastNotifiedAt < WATCHDOG_COOLDOWN_MS) continue
+
+            // Only wake Architect / Investigator when the main session is idle (never interrupt a running turn)
+            const rootResp = await ctx.session.get({ sessionID: live.rootSessionID })
+            const rootInfo = ((rootResp as any)?.data ?? rootResp) as any
+            if (!isPrimaryABAgent(rootInfo?.agent)) continue
+            const rootBusy = rootInfo?.time?.busy
+            const rootIdle = rootInfo?.time?.idle
+            const rootIsBusy =
+              typeof rootBusy === "number" && (typeof rootIdle !== "number" || rootBusy > rootIdle)
+            if (rootIsBusy) continue
+
+            wMeta.lastNotifiedAt = now
+            wMeta.notifyCount += 1
+            watchdogMeta.set(childID, wMeta)
+
             await upsertLiveActivity(childID, {
-              pendingPermissions: pendingPerms.length,
+              watchdogNotified: true,
               preserveTimestamp: true,
+              event: {
+                time: now,
+                kind: "warn",
+                label: `Watchdog: ${Math.floor(silentMs / 1000)}s 无输出，已自动唤醒 Architect 巡检`,
+              },
             })
-          }
 
-          const rootStateForWatchdog = await getSessionState(live.rootSessionID)
-          if (!getEffectiveConfig(rootStateForWatchdog).autoWatchdog) continue
-
-          const wMeta = watchdogMeta.get(childID) ?? { lastNotifiedAt: 0, notifyCount: 0 }
-          const silentMs = now - live.lastActivityAt
-          const isPermBlocked =
-            pendingPerms.length > 0 &&
-            now - (wMeta.permWaitSince ?? live.lastActivityAt) >= WATCHDOG_PERM_WAIT_MS
-
-          const isShell = live.activeTool === "shell" || live.activeTool === "bash"
-          const stallThresholdMs = isShell
-            ? live.activeToolTimeoutMs && live.activeToolTimeoutMs > 180_000
-              ? WATCHDOG_LONG_SHELL_STALL_MS
-              : WATCHDOG_SHELL_STALL_MS
-            : WATCHDOG_NON_SHELL_STALL_MS
-
-          const isStalled = silentMs >= stallThresholdMs
-          if (!isPermBlocked && !isStalled) continue
-
-          if (wMeta.notifyCount >= WATCHDOG_MAX_NOTIFIES_PER_CHILD) continue
-          if (wMeta.lastNotifiedAt > 0 && now - wMeta.lastNotifiedAt < WATCHDOG_COOLDOWN_MS) continue
-
-          // Only wake Architect / Investigator when the main session is currently idle (avoid interrupting user mid-turn)
-          const rootResp = await ctx.session.get({ sessionID: live.rootSessionID })
-          const rootInfo = ((rootResp as any)?.data ?? rootResp) as any
-          if (!isPrimaryABAgent(rootInfo?.agent)) continue
-          const rootBusy = rootInfo?.time?.busy
-          const rootIdle = rootInfo?.time?.idle
-          const rootIsBusy =
-            typeof rootBusy === "number" && (typeof rootIdle !== "number" || rootBusy > rootIdle)
-          if (rootIsBusy) continue
-
-          wMeta.lastNotifiedAt = now
-          wMeta.notifyCount += 1
-          watchdogMeta.set(childID, wMeta)
-
-          await upsertLiveActivity(childID, {
-            watchdogNotified: true,
-            preserveTimestamp: true,
-            event: {
-              time: now,
-              kind: "warn",
-              label: isPermBlocked
-                ? "Watchdog: 等待权限审批，已自动通知 Architect"
-                : `Watchdog: ${Math.floor(silentMs / 1000)}s 无输出，已自动唤醒 Architect 巡检`,
-            },
-          })
-
-          const reasonLine = isPermBlocked
-            ? `Subagent \`${childID}\` (${live.agent}) is BLOCKED waiting on ${pendingPerms.length} pending permission request(s).`
-            : `Subagent \`${childID}\` (${live.agent}, model=${live.model}) has produced no new output for ${Math.floor(
+            // Appended as a new message at the tail of the root conversation -> prompt cache stays valid.
+            await ctx.session.synthetic({
+              sessionID: live.rootSessionID,
+              description: `ab-mode Watchdog: 自动巡检 ${live.agent}`,
+              text: `[ab-mode WATCHDOG] Subagent \`${childID}\` (${live.agent}, model=${live.model}) has produced no new output for ${Math.floor(
                 silentMs / 1000,
-              )}s while running: \`${live.currentAction}\`.`
-
-          await ctx.session.synthetic({
-            sessionID: live.rootSessionID,
-            description: `ab-mode Watchdog: 自动巡检 ${live.agent}`,
-            text: `[ab-mode WATCHDOG] ${reasonLine}
+              )}s while running: \`${live.currentAction}\`.
 
 Please inspect this subagent yourself right now so the user does NOT have to do it manually:
 1. Call \`ab_inspect_subagent({ sessionID: "${childID}" })\` (and if it's running a shell command, optionally check process CPU/output with a read-only shell command like \`ps\`).
 2. If it is genuinely making progress on a legitimate long task (e.g. heavy backtest/build with active CPU), give the user a 1-sentence reassurance and continue waiting.
-3. If it is waiting on a permission prompt, clearly tell the user what needs approval.
-4. If it is hung, deadlocked, waiting on stdin, or running a broken/runaway command, call \`ab_interrupt_subagent({ sessionID: "${childID}", reason: "..." })\` and immediately recover/re-dispatch with fixed instructions.`,
-          })
-        } catch {
-          // Keep watchdog resilient across ticks.
+3. If it is hung, deadlocked, waiting on stdin, or running a broken/runaway command, call \`ab_interrupt_subagent({ sessionID: "${childID}", reason: "..." })\` and immediately recover/re-dispatch with fixed instructions.`,
+            })
+          } catch {
+            // Keep watchdog resilient across ticks.
+          }
         }
+      } finally {
+        watchdogTickRunning = false
       }
     }
 
