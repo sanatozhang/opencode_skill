@@ -31,6 +31,8 @@ export interface ABConfigPayload {
   language: "zh" | "en"
   modelA: string
   modelB: string
+  planReviewModel: string
+  planReviewMode: "auto" | "always" | "off"
   defaultRounds: number
   autoTrigger: boolean
   strictScope: boolean
@@ -49,6 +51,7 @@ export interface ABGetConfigOutput {
     allowedFiles: string[]
     coderSessionID: string | null
     auditLines: string[]
+    overrides: string[]
   } | null
 }
 
@@ -114,6 +117,8 @@ const ConfigSchema = {
     language: { type: "string", enum: ["zh", "en"] },
     modelA: { type: "string" },
     modelB: { type: "string" },
+    planReviewModel: { type: "string" },
+    planReviewMode: { type: "string", enum: ["auto", "always", "off"] },
     defaultRounds: { type: "number" },
     autoTrigger: { type: "boolean" },
     strictScope: { type: "boolean" },
@@ -126,6 +131,8 @@ const ConfigSchema = {
     "language",
     "modelA",
     "modelB",
+    "planReviewModel",
+    "planReviewMode",
     "defaultRounds",
     "autoTrigger",
     "strictScope",
@@ -182,6 +189,7 @@ export const ABModeRpc = Rpc.define({
                   allowedFiles: { type: "array", items: { type: "string" } },
                   coderSessionID: { anyOf: [{ type: "string" }, { type: "null" }] },
                   auditLines: { type: "array", items: { type: "string" } },
+                  overrides: { type: "array", items: { type: "string" } },
                 },
                 required: [
                   "roundsUsed",
@@ -190,6 +198,7 @@ export const ABModeRpc = Rpc.define({
                   "allowedFiles",
                   "coderSessionID",
                   "auditLines",
+                  "overrides",
                 ],
                 additionalProperties: false,
               },
@@ -208,6 +217,8 @@ export const ABModeRpc = Rpc.define({
           language: { type: "string", enum: ["zh", "en"] },
           modelA: { type: "string" },
           modelB: { type: "string" },
+          planReviewModel: { type: "string" },
+          planReviewMode: { type: "string", enum: ["auto", "always", "off"] },
           defaultRounds: { type: "number" },
           autoTrigger: { type: "boolean" },
           strictScope: { type: "boolean" },

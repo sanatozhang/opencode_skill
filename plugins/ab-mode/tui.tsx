@@ -37,6 +37,8 @@ function agentBadge(agent: string): { label: string; color: string } {
   if (agent === "coder") return { label: "Coder (B)", color: "#22C55E" }
   if (agent === "coder-review") return { label: "Coder Reviewer (B 盲审)", color: "#10B981" }
   if (agent === "architect-review") return { label: "Architect Reviewer (A 盲审)", color: "#A78BFA" }
+  if (agent === "plan-review-arch") return { label: "Plan Review (方案盲审)", color: "#F59E0B" }
+  if (agent === "plan-review-impl") return { label: "Plan Review (B 可施工性)", color: "#06B6D4" }
   return { label: agent, color: "#7C6AF5" }
 }
 
@@ -69,6 +71,17 @@ function reviewModeLabel(mode: string, lang: ABLang): string {
   if (mode === "hybrid") return "hybrid (主会话核对 + 终审盲审)"
   if (mode === "fresh") return "fresh (每轮零上下文盲审)"
   return "stateful (仅主会话带上下文审)"
+}
+
+function planReviewModeLabel(mode: string, lang: ABLang): string {
+  if (lang === "en") {
+    if (mode === "always") return "always (blind review every plan)"
+    if (mode === "off") return "off (skip blind plan review)"
+    return "auto (trigger if ≥100 effective code lines)"
+  }
+  if (mode === "always") return "always (每次方案必审)"
+  if (mode === "off") return "off (关闭方案盲审)"
+  return "auto (有效代码改动 ≥100 行自动盲审)"
 }
 
 export default Plugin.define({
@@ -198,10 +211,11 @@ export default Plugin.define({
       }
     }
 
-    // Secondary menu: pick a model from live provider catalog (plus custom input option)
+    // Secondary menu: pick a model from live provider catalog (plus optional clear & custom input)
     const pickModel = async (
       title: string,
       currentSpec: string,
+      opts?: { allowClear?: boolean; clearTitle?: string; clearDescription?: string },
     ): Promise<string | undefined> => {
       const loc = context.location ?? context.data.location.default()
       try {
@@ -235,15 +249,32 @@ export default Plugin.define({
           return a.id.localeCompare(b.id)
         })
 
-      const options = sorted.map((m) => {
+      const options: Array<{
+        title: string
+        value: string
+        description?: string
+        category?: string
+      }> = []
+
+      if (opts?.allowClear) {
+        options.push({
+          title: opts.clearTitle ?? "恢复默认：不启用 Model C（使用 A + B 盲审）",
+          value: "__clear__",
+          description:
+            opts.clearDescription ?? (!currentSpec ? "当前选中" : "清空 Model C，恢复默认 A + B"),
+          category: "默认",
+        })
+      }
+
+      for (const m of sorted) {
         const full = `${m.providerID}/${m.id}`
-        return {
+        options.push({
           title: m.name ? `${m.name} (${full})` : full,
           value: full,
           description: full === currentSpec ? "当前选中" : undefined,
           category: m.providerID,
-        }
-      })
+        })
+      }
 
       options.push({
         title: "自定义输入 (provider/model 或带 #variant)…",
@@ -254,14 +285,15 @@ export default Plugin.define({
 
       const picked = await context.ui.dialog.select({
         title,
-        current: currentSpec,
+        current: currentSpec || (opts?.allowClear ? "__clear__" : undefined),
         options,
       })
       if (!picked) return undefined
+      if (picked === "__clear__") return ""
       if (picked === "__custom__") {
         const typed = await context.ui.dialog.prompt({
           title: `${title} — 自定义模型 ID`,
-          placeholder: currentSpec,
+          placeholder: currentSpec || "provider/model",
         })
         return typed?.trim() || undefined
       }
@@ -323,6 +355,34 @@ export default Plugin.define({
             description: L(
               "展开选择 Model B（Coder & 盲自审）",
               "Select Model B (Coder & Blind Self-Reviewer)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
+          },
+          {
+            title: L(
+              `方案盲审模式: ${planReviewModeLabel(c.planReviewMode, curLang)}`,
+              `Plan Blind Review: ${planReviewModeLabel(c.planReviewMode, curLang)}`,
+            ),
+            value: "planReviewMode",
+            description: L(
+              "A 写完方案后、人工审批前先跑无上下文双模型盲审（支持在对话框实时指定）",
+              "Run zero-context dual-model plan review before human approval (chat-overridable)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
+          },
+          {
+            title: L(
+              `方案盲审 Model C（可选）: ${
+                c.planReviewModel ? `${c.planReviewModel} (C+B)` : "未启用（默认 A+B）"
+              }`,
+              `Plan Review Model C (Optional): ${
+                c.planReviewModel ? `${c.planReviewModel} (C+B)` : "Not set (default A+B)"
+              }`,
+            ),
+            value: "planReviewModel",
+            description: L(
+              "留空默认 A+B 盲审；设置后自动变为 C+B（保持 2 份意见不混乱，也支持对话框实时指定）",
+              "Empty = default A+B; when set = C+B (2 voices only; also overridable live in chat)",
             ),
             category: L("模型与流程", "Models & Workflow"),
           },
@@ -561,6 +621,85 @@ export default Plugin.define({
           continue
         }
 
+        if (choice === "planReviewMode") {
+          const picked = await context.ui.dialog.select({
+            title: L("选择方案盲审触发时机 (planReviewMode)", "Select Plan Blind Review Mode"),
+            current: c.planReviewMode,
+            options: [
+              {
+                title: L("auto — 有效代码改动 ≥100 行自动盲审（推荐）", "auto — trigger if ≥100 effective lines (Recommended)"),
+                value: "auto",
+                description: L(
+                  "排除格式化/注释/空行后 <100 行的小改动自动跳过；≥100 行或高风险方案自动跑盲审",
+                  "Skip small edits (<100 effective lines excl. formatting/comments); auto-run on ≥100 lines",
+                ),
+              },
+              {
+                title: L("always — 每次方案必审", "always — blind review every plan"),
+                value: "always",
+                description: L(
+                  "无论改动大小，每次 A 出方案都先跑无上下文双盲审再交人工复审",
+                  "Always run zero-context dual plan review before human approval",
+                ),
+              },
+              {
+                title: L("off — 关闭自动方案盲审", "off — disable automatic plan review"),
+                value: "off",
+                description: L(
+                  "默认跳过，仍可在对话框临时说「审一下方案 / 用 C 模型加强 review」实时触发",
+                  "Skip by default; still triggerable anytime live via chat prompt",
+                ),
+              },
+            ],
+          })
+          if (picked && picked !== c.planReviewMode) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              planReviewMode: picked as "auto" | "always" | "off",
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: L(`方案盲审模式已设为 ${picked}`, `Plan review mode set to ${picked}`),
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "planReviewModel") {
+          const picked = await pickModel(
+            L("选择方案盲审 Model C（可选，留空恢复默认 A+B）", "Select Optional Plan Review Model C"),
+            c.planReviewModel,
+            {
+              allowClear: true,
+              clearTitle: L(
+                "恢复默认：不启用 Model C（使用 A + B 盲审）",
+                "Restore Default: No Model C (use A + B)",
+              ),
+              clearDescription: L(
+                !c.planReviewModel ? "当前默认" : "清空 Model C，恢复默认 A + B",
+                !c.planReviewModel ? "Currently active" : "Clear Model C and use A + B",
+              ),
+            },
+          )
+          if (picked !== undefined && picked !== c.planReviewModel) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              planReviewModel: picked,
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: picked
+                ? L(`Model C 已设为 ${picked}（方案盲审切换为 C + B）`, `Model C set to ${picked} (C + B)`)
+                : L("已清空 Model C，方案盲审恢复默认 A + B", "Cleared Model C; restored default A + B"),
+              variant: "success",
+              duration: 2600,
+            })
+          }
+          continue
+        }
+
         if (choice === "planApproval") {
           const picked = await context.ui.dialog.select({
             title: "选择计划审批策略 (planApproval)",
@@ -752,8 +891,12 @@ export default Plugin.define({
 
         if (choice === "session:status" && s) {
           const lines = [
-            `Model A: ${c.modelA} (reviewMode=${c.reviewMode}, planApproval=${c.planApproval})`,
+            `Model A: ${c.modelA} (codeReview=${c.reviewMode}, planApproval=${c.planApproval})`,
             `Model B: ${c.modelB} (freshCoderReview=${c.freshCoderReview ? "开" : "关"})`,
+            `方案盲审: mode=${c.planReviewMode} · ${
+              c.planReviewModel ? `C+B (${c.planReviewModel} + ${c.modelB})` : `默认 A+B (${c.modelA} + ${c.modelB})`
+            }`,
+            ...(s.overrides.length > 0 ? [`本会话实时覆盖: ${s.overrides.join(", ")}`] : []),
             `本会话轮次: ${s.roundsUsed} / ${s.maxRounds}`,
             `计划文档: ${s.planPath ?? "(尚未生成)"}`,
             `文件白名单 (${s.allowedFiles.length}): ${

@@ -2,6 +2,8 @@
   "language": "zh",
   "modelA": "google/gemini-2.5-pro",
   "modelB": "deepseek/deepseek-chat",
+  "planReviewModel": "",
+  "planReviewMode": "auto",
   "defaultRounds": 3,
   "autoTrigger": true,
   "strictScope": false,

@@ -11,11 +11,18 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
 
 ### 核心特性
 
-- **双模型分工（4 Agent 架构）**
-  - `architect`（主 Agent，Model A）：负责头脑风暴、方案设计与执行计划、拆模块派发、验收与迭代
-  - `coder`（子 Agent，Model B）：全能力编码执行，支持大 Plan 按互斥文件归属**多 Coder 并发**（同波次只计 1 轮），交付前自测 + diff 检查 + 自我反思
+- **双模型分工 + 方案双盲审（6 Agent 架构）**
+  - `architect`（主 Agent，Model A）：**支持双轨任务** — ① 需求头脑风暴、架构设计与执行计划；② **问题排查、根因分析与修复方案**。同时负责拆模块派发、验收与**独立重验**（当 Model B 修复或验证结果不可靠时，由 Model A 亲自/盲审重跑只读验证并打回返工）
+  - `plan-review-arch`（子 Agent，默认 Model A，配置 Model C 后自动切换 Model C，零上下文只读盲审）：在人工审批前核查方案与仓库真实代码一致性、捕获架构盲区并执行**反向防跑偏检查**（禁止顺手重构、扩展范围或 nitpick）
+  - `plan-review-impl`（子 Agent，Model B 零上下文只读盲审）：以实际执行者视角预检 `Allowed Files` 完整性、接口契约清晰度与测试可执行性，避免 Coder 编码时卡壳
+  - `coder`（子 Agent，Model B）：全能力编码与 Bug 修复执行，支持大 Plan 按互斥文件归属**多 Coder 并发**（同波次只计 1 轮），交付前完成复现/回归验证 + diff 检查 + 自我反思
   - `coder-review`（子 Agent，Model B 零上下文盲审）：只读独立复查改动与计划一致性
-  - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审
+  - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审与独立重验
+- **方案双盲审默认 `A + B`，Model C 可选接入 & 阈值防打扰**
+  - 默认 `planReviewMode: "auto"`：预估**有效代码改动（排除格式化、空行、注释、样板代码）< 100 行**且无高风险架构/数据变更时自动跳过，避免小改动频繁触发；≥ 100 行自动并发派发双盲审（1 轮封顶），Architect 过滤越界建议并修订后再交给人工终审
+  - 默认 `planReviewModel: ""`（不启用第三模型，仅用 `A + B`）；在 `/ab-config` 配置 Model C 或在对话框直接指定（如「用某模型做 C 加强 review」）后自动切为 **`C + B`**（始终保持 2 份评审意见不混乱）
+- **对话框实时配置覆盖（全配置即时生效）**
+  - 通过内置 `ab_update_config` 工具，用户在聊天输入框直接说「用 `<model>` 做 C 模型加强 review」「恢复默认 A+B」「这次方案跑盲审 / 跳过方案盲审」「切到全自动」「开启严格白名单」「最大轮数调到 8」等，均**当轮实时生效**（默认仅作用于当前会话；明确要求「全局 / 设为默认」时才写入 `ab-mode.json`）
 - **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮），在 `/ab-config` 调高默认轮数也会立刻同步生效到当前会话
 - **零 KV Cache 失效**：Server/TUI 动态状态不污染双端 System Prompt Prefix
 - **并行多 Coder 防撞护栏**：同波次并发运行多个 `coder` 时，自动检测并拦截对同一文件的并发覆写，防止多分支改动互相覆盖
@@ -26,7 +33,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   ```
   （未配置时插件会自动优雅降级为 Coder 本地 `git diff` 自检，不反复报错）
 - **极简命令面（3 个命令）**
-  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--new`/`-n` 新 Tab 开启下一个需求、`--rounds=1..5`、`--auto`/`--first-only`/`--confirm`、`--model-a=...`、`--model-b=...`），也支持自然语言自动触发
+  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--new`/`-n` 新 Tab 开启下一个需求、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）
   - `/ab-watch`：开关实时子 Agent 日志分屏（快捷键 `j` 跳入、`k` 中断、`f` 全屏、`q` 关闭）
 
@@ -88,8 +95,10 @@ cp ab-mode.example.json ~/.config/opencode/ab-mode.json
 |---|---|---|
 | `language` | `"zh"` | 插件界面、提示与 Architect 默认输出语言（`"zh"` 中文 / `"en"` 英文） |
 | `modelA` | `google/gemini-2.5-pro` | Architect 与 Architect Blind Reviewer 模型 |
-| `modelB` | `deepseek/deepseek-chat` | Coder 与 Coder Blind Reviewer 模型 |
-| `defaultRounds` | `3` | 单任务默认最大迭代轮数（1–5） |
+| `modelB` | `deepseek/deepseek-chat` | Coder、Coder Blind Reviewer 与 Plan Impl Reviewer 模型 |
+| `planReviewModel` | `""` | 可选第三模型（Model C）；留空默认 `A + B` 盲审，设置后自动切换为 `C + B` |
+| `planReviewMode` | `"auto"` | 方案盲审触发时机：`auto`（有效代码改动 ≥100 行自动盲审）/ `always` / `off` |
+| `defaultRounds` | `3` | 单任务默认最大迭代轮数（1–20，软上限，用户回复继续自动扩容） |
 | `autoTrigger` | `true` | 自然语言提到「讨论方案/架构」时自动切入 A/B 模式 |
 | `planApproval` | `"first-only"` | 计划审批策略：`first-only` / `auto` / `confirm` |
 | `reviewMode` | `"hybrid"` | Model A 复核模式：`hybrid` / `fresh` / `stateful` |
