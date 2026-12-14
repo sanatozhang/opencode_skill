@@ -1,7 +1,7 @@
 {
   "name": "opencode-ab-mode",
-  "version": "1.0.0",
-  "description": "OpenCode V2 A/B Dual-Model Collaboration Plugin (Architect + Parallel Multi-Coder + Blind Review + Live TUI Watchdog)",
+  "version": "1.1.0",
+  "description": "OpenCode V2 Plugin Suite: A/B Dual-Model Collaboration (ab-mode) + Bottom Execution Recap & Anti-Drift Focus Anchor (focus-recap)",
   "type": "module",
   "exports": {
     ".": "./plugins/ab-mode/server.ts",
@@ -10,7 +10,9 @@
   },
   "files": [
     "plugins/ab-mode",
+    "plugins/focus-recap",
     "ab-mode.example.json",
+    "focus-recap.example.json",
     "README.md"
   ],
   "peerDependencies": {

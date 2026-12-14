@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "recapEnabled": true,
+  "recapShowByDefault": true,
+  "focusEnabled": true,
+  "driftGuardEnabled": true,
+  "autoSteerOnDrift": true,
+  "propagateToSubagents": true,
+  "driftCheckInterval": 8,
+  "helperModel": ""
+}

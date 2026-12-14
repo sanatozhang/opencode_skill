@@ -1,0 +1,806 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { Plugin, usePlugin } from "@opencode/plugin/tui"
+import {
+  FocusRecapRpc,
+  type FocusRecapConfigPayload,
+  type FocusRecapSessionState,
+  type RecapEntryPayload,
+} from "./rpc.js"
+
+/**
+ * Focus & Recap Plugin for OpenCode V2 (TUI part)
+ *
+ * - Bottom Recap bar (`session.composer.top`): concise summary of the latest execution turn
+ *   plus the active Focus Anchor (auto-collapses to 1 compact line while running so it
+ *   coexists cleanly with `ab-mode`).
+ * - History & Focus side panel (`session.panel`): `/recap history`
+ * - Zero-token slash commands:
+ *     - `/recap [history|now]`
+ *     - `/focus [<topic>|unlock|clear]`
+ */
+
+const PANEL_NAME = "focus-recap.panel"
+
+function formatDuration(ms: number): string {
+  if (!ms || ms < 1000) return "<1s"
+  const sec = Math.floor(ms / 1000)
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  return `${min}m${rem < 10 ? "0" : ""}${rem}s`
+}
+
+function formatClock(ts: number): string {
+  if (!ts) return ""
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function truncate(text: string, max: number): string {
+  if (!text) return ""
+  if (text.length <= max) return text
+  return text.slice(0, Math.max(1, max - 1)) + "…"
+}
+
+function driftBadge(status: FocusRecapSessionState["drift"]["status"]): {
+  label: string
+  color: string
+} {
+  if (status === "off-track") return { label: "✗ 偏离主题", color: "#EF4444" }
+  if (status === "warning") return { label: "⚠ 注意偏离", color: "#F59E0B" }
+  if (status === "aligned") return { label: "✓ 贴合主题", color: "#22C55E" }
+  return { label: "● 守卫就绪", color: "#94A3B8" }
+}
+
+function recapMetaLine(r: RecapEntryPayload): string {
+  const parts: string[] = [`◆ Recap`, formatClock(r.completedAt)]
+  if (r.durationMs > 0) parts.push(formatDuration(r.durationMs))
+  if (r.toolCount > 0) parts.push(`${r.toolCount}步`)
+  if (r.editedFiles.length > 0) parts.push(`改${r.editedFiles.length}文件`)
+  if (r.verifyStatus === "passed") parts.push("验证✓")
+  else if (r.verifyStatus === "failed") parts.push("验证✗")
+  if (r.subagents.length > 0) parts.push(r.subagents.join(","))
+  if (r.outcome === "failed") parts.push("失败")
+  else if (r.outcome === "interrupted") parts.push("已中断")
+  if (r.summarizing) parts.push("总结中…")
+  return parts.filter(Boolean).join(" · ")
+}
+
+export default Plugin.define({
+  id: "focus-recap.tui",
+  setup(context) {
+    const [stateByRoot, setStateByRoot] = createSignal<Record<string, FocusRecapSessionState>>({})
+    const [historyByRoot, setHistoryByRoot] = createSignal<Record<string, RecapEntryPayload[]>>({})
+    const [config, setConfig] = createSignal<FocusRecapConfigPayload | null>(null)
+    const [collapsed, setCollapsed] = createSignal(false)
+    const fetchedRoots = new Set<string>()
+
+    const rpc = context.client.rpc(FocusRecapRpc)
+
+    const resolveSessionID = (slotSessionID?: string): string | undefined => {
+      if (slotSessionID) return slotSessionID
+      const route = context.ui.router.current() as { type?: string; sessionID?: string } | undefined
+      return route?.type === "session" ? route.sessionID : undefined
+    }
+
+    const resolveRootID = (sessionID: string | undefined): string | undefined => {
+      if (!sessionID) return undefined
+      try {
+        return context.data.session.root(sessionID) || sessionID
+      } catch {
+        return sessionID
+      }
+    }
+
+    const fetchSnapshot = async (rootSessionID: string | undefined, force = false) => {
+      if (!rootSessionID) return
+      if (!force && fetchedRoots.has(rootSessionID)) return
+      fetchedRoots.add(rootSessionID)
+      try {
+        const res = (await rpc.snapshot({ rootSessionID })) as {
+          state: FocusRecapSessionState
+          config: FocusRecapConfigPayload
+          history: RecapEntryPayload[]
+        }
+        if (res?.config) {
+          setConfig(res.config)
+          if (!force && res.config.recapShowByDefault === false) {
+            setCollapsed(true)
+          }
+        }
+        if (res?.state) {
+          setStateByRoot((prev) => ({ ...prev, [res.state.rootSessionID]: res.state }))
+        }
+        if (Array.isArray(res?.history)) {
+          setHistoryByRoot((prev) => ({
+            ...prev,
+            [res.state?.rootSessionID ?? rootSessionID]: res.history,
+          }))
+        }
+      } catch {
+        fetchedRoots.delete(rootSessionID)
+      }
+    }
+
+    const unsubState = rpc.events.on("state", (event) => {
+      const st = event.data as FocusRecapSessionState
+      if (!st?.rootSessionID) return
+      setStateByRoot((prev) => ({ ...prev, [st.rootSessionID]: st }))
+      if (st.latestRecap) {
+        setHistoryByRoot((prev) => {
+          const cur = prev[st.rootSessionID] ?? []
+          const idx = cur.findIndex((item) => item.id === st.latestRecap!.id)
+          const next =
+            idx >= 0
+              ? cur.map((item, i) => (i === idx ? st.latestRecap! : item))
+              : [st.latestRecap!, ...cur].slice(0, 10)
+          return { ...prev, [st.rootSessionID]: next }
+        })
+      }
+    })
+
+    const unsubConfig = rpc.events.on("configUpdated", (event) => {
+      const cfg = event.data as FocusRecapConfigPayload
+      if (cfg) setConfig(cfg)
+    })
+
+    const toggleHistoryPanel = () => {
+      const current = context.ui.panel.current()
+      if (current?.name === PANEL_NAME) {
+        context.ui.panel.close()
+        return
+      }
+      const sid = resolveSessionID()
+      const rootID = resolveRootID(sid)
+      if (!rootID) {
+        context.ui.toast.show({
+          title: "Focus & Recap",
+          message: "请在会话内打开 Recap 历史面板",
+          variant: "warning",
+          duration: 2000,
+        })
+        return
+      }
+      void fetchSnapshot(rootID, true)
+      context.ui.panel.open(PANEL_NAME)
+    }
+
+    const openFocusMenu = async () => {
+      const sid = resolveSessionID()
+      const rootID = resolveRootID(sid)
+      if (rootID) await fetchSnapshot(rootID, true)
+
+      while (true) {
+        const cfg = config()
+        const st = rootID ? stateByRoot()[rootID] : undefined
+        const anchor = st?.anchor ?? null
+
+        const options: Array<{
+          title: string
+          value: string
+          description?: string
+          category?: string
+        }> = []
+
+        if (rootID) {
+          options.push(
+            {
+              title: anchor
+                ? `锁定/修改当前主题: ${truncate(anchor.topic, 38)}`
+                : "设置并锁定当前会话主题 (/focus <主题>)",
+              value: "focus:set",
+              description: anchor
+                ? `${anchor.locked ? "已锁定" : "自动提取"} · 同时约束普通模式与 A/B 子代理`
+                : "输入目标主题，防止执行与压缩过程中跑偏",
+              category: "当前会话主题锚点",
+            },
+            {
+              title: "编辑约束条件 / 不做清单 (Constraints / Out of Scope)",
+              value: "focus:constraints",
+              description: anchor
+                ? `约束 ${anchor.constraints.length} 条 · 不做 ${anchor.outOfScope.length} 条`
+                : "需先设置主题锚点",
+              category: "当前会话主题锚点",
+            },
+          )
+          if (anchor?.locked) {
+            options.push({
+              title: "解锁主题（恢复自动演进）",
+              value: "focus:unlock",
+              description: "保留当前主题，但允许随后续新话题自动更新",
+              category: "当前会话主题锚点",
+            })
+          }
+          if (anchor) {
+            options.push({
+              title: "清除当前主题锚点",
+              value: "focus:clear",
+              description: "移除本会话的 focus-anchor 注入",
+              category: "当前会话主题锚点",
+            })
+          }
+          options.push(
+            {
+              title: "立即重新生成本轮 Recap",
+              value: "recap:now",
+              description: "基于当前会话最近一轮执行刷新底部总结",
+              category: "Recap 面板",
+            },
+            {
+              title: collapsed() ? "展开底部 Recap 卡片" : "折叠底部 Recap 卡片",
+              value: "recap:toggle",
+              description: "快捷命令: /recap",
+              category: "Recap 面板",
+            },
+            {
+              title: "打开 Recap 历史与焦点侧边栏 (/recap history)",
+              value: "recap:panel",
+              description: `查看最近 ${st?.historyCount ?? 0} 条执行总结与完整锚点`,
+              category: "Recap 面板",
+            },
+          )
+        }
+
+        if (cfg) {
+          options.push(
+            {
+              title: `插件总开关: ${cfg.enabled ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:enabled",
+              description: "控制整个 focus-recap 插件（默认开启）",
+              category: "全局设置",
+            },
+            {
+              title: `底部 Recap 总结: ${cfg.recapEnabled ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:recapEnabled",
+              description: "每次执行完成后在底部生成最近一轮结果总结",
+              category: "全局设置",
+            },
+            {
+              title: `主题锚点注入: ${cfg.focusEnabled ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:focusEnabled",
+              description: "KV-Cache 安全注入 focus-anchor，抗 /compact 遗忘",
+              category: "全局设置",
+            },
+            {
+              title: `约束 A/B 模式与子代理: ${cfg.propagateToSubagents ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:propagateToSubagents",
+              description: "将主题锚点自动同步到 Coder / Reviewer 等所有子代理",
+              category: "全局设置",
+            },
+            {
+              title: `执行中偏离守卫 (Drift Guard): ${cfg.driftGuardEnabled ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:driftGuardEnabled",
+              description: `每 ${cfg.driftCheckInterval} 步工具调用后台异步检查一次是否跑偏`,
+              category: "全局设置",
+            },
+            {
+              title: `偏离时自动纠偏提醒: ${cfg.autoSteerOnDrift ? "已开启 ✓" : "已关闭"}`,
+              value: "toggle:autoSteerOnDrift",
+              description: "仅在判定跑偏时于最新工具结果末尾附带纠偏提示（不破缓存）",
+              category: "全局设置",
+            },
+          )
+        }
+
+        const choice = await context.ui.dialog.select({
+          title: "Focus & Recap 控制中心 (Esc 退出)",
+          options,
+        })
+        if (!choice) return
+
+        if (choice === "focus:set" && rootID) {
+          const nextTopic = await context.ui.dialog.prompt({
+            title: "设置并锁定本会话主题",
+            placeholder: anchor?.topic || "例如：只修登录超时问题，不重构鉴权模块",
+          })
+          if (nextTopic && nextTopic.trim()) {
+            await rpc.setFocus({ sessionID: rootID, topic: nextTopic.trim(), lock: true })
+            context.ui.toast.show({
+              title: "Focus Anchor",
+              message: `已锁定主题：${truncate(nextTopic.trim(), 48)}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "focus:constraints" && rootID) {
+          if (!anchor) {
+            context.ui.toast.show({
+              title: "Focus Anchor",
+              message: "请先设置一个核心主题",
+              variant: "warning",
+              duration: 2000,
+            })
+            continue
+          }
+          const cRaw = await context.ui.dialog.prompt({
+            title: "约束条件（用中文或英文分号 ; 分隔，留空则清空）",
+            placeholder: anchor.constraints.join("; ") || "例如：必须保留旧接口兼容; 补全单测",
+          })
+          if (cRaw !== undefined) {
+            const oRaw = await context.ui.dialog.prompt({
+              title: "明确不做 / Out of Scope（用 ; 分隔，留空则清空）",
+              placeholder: anchor.outOfScope.join("; ") || "例如：不要改前端样式; 不要升级依赖",
+            })
+            const constraints = cRaw
+              .split(/[;；]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+            const outOfScope =
+              oRaw !== undefined
+                ? oRaw
+                    .split(/[;；]/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : anchor.outOfScope
+            await rpc.setFocus({
+              sessionID: rootID,
+              topic: anchor.topic,
+              constraints,
+              outOfScope,
+              lock: true,
+            })
+            context.ui.toast.show({
+              title: "Focus Anchor",
+              message: `已更新约束（${constraints.length}）与不做清单（${outOfScope.length}）`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "focus:unlock" && rootID) {
+          await rpc.clearFocus({ sessionID: rootID, unlockOnly: true })
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: "已解锁主题（恢复自动演进）",
+            variant: "info",
+            duration: 2000,
+          })
+          continue
+        }
+
+        if (choice === "focus:clear" && rootID) {
+          await rpc.clearFocus({ sessionID: rootID, unlockOnly: false })
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: "已清除当前会话主题锚点",
+            variant: "info",
+            duration: 2000,
+          })
+          continue
+        }
+
+        if (choice === "recap:now" && rootID) {
+          context.ui.toast.show({
+            title: "Recap",
+            message: "正在刷新最近一次执行总结…",
+            variant: "info",
+            duration: 1800,
+          })
+          void rpc.regenerateRecap({ sessionID: rootID })
+          return
+        }
+
+        if (choice === "recap:toggle") {
+          setCollapsed((v) => !v)
+          return
+        }
+
+        if (choice === "recap:panel") {
+          toggleHistoryPanel()
+          return
+        }
+
+        if (choice.startsWith("toggle:") && cfg) {
+          const field = choice.slice("toggle:".length) as keyof FocusRecapConfigPayload
+          const nextVal = !cfg[field]
+          const res = (await rpc.updateConfig({ [field]: nextVal } as any)) as {
+            config: FocusRecapConfigPayload
+          }
+          if (res?.config) setConfig(res.config)
+          context.ui.toast.show({
+            title: "Focus & Recap",
+            message: `${field} 已${nextVal ? "开启" : "关闭"}`,
+            variant: "success",
+            duration: 2000,
+          })
+          continue
+        }
+      }
+    }
+
+    const handleRecapCommand = async (rawInput?: string) => {
+      const arg = (rawInput ?? "").trim().toLowerCase()
+      const sid = resolveSessionID()
+      const rootID = resolveRootID(sid)
+
+      if (arg === "history" || arg === "h" || arg === "panel" || arg === "log") {
+        toggleHistoryPanel()
+        return
+      }
+      if (arg === "now" || arg === "refresh" || arg === "run") {
+        if (!rootID) return
+        context.ui.toast.show({
+          title: "Recap",
+          message: "正在重新生成本轮总结…",
+          variant: "info",
+          duration: 1800,
+        })
+        await rpc.regenerateRecap({ sessionID: rootID })
+        setCollapsed(false)
+        return
+      }
+      if (arg === "show" || arg === "open") {
+        setCollapsed(false)
+        return
+      }
+      if (arg === "hide" || arg === "close") {
+        setCollapsed(true)
+        return
+      }
+
+      setCollapsed((v) => {
+        const next = !v
+        context.ui.toast.show({
+          title: "Recap",
+          message: next ? "已折叠底部 Recap（再次输入 /recap 展开）" : "已展开底部 Recap",
+          variant: "info",
+          duration: 1800,
+        })
+        return next
+      })
+    }
+
+    const handleFocusCommand = async (rawInput?: string) => {
+      const arg = (rawInput ?? "").trim()
+      if (!arg) {
+        await openFocusMenu()
+        return
+      }
+      const sid = resolveSessionID()
+      const rootID = resolveRootID(sid)
+      if (!rootID) {
+        context.ui.toast.show({
+          title: "Focus Anchor",
+          message: "请在会话内使用 /focus",
+          variant: "warning",
+          duration: 2000,
+        })
+        return
+      }
+      const lower = arg.toLowerCase()
+      if (lower === "clear" || lower === "off" || lower === "reset") {
+        await rpc.clearFocus({ sessionID: rootID, unlockOnly: false })
+        context.ui.toast.show({
+          title: "Focus Anchor",
+          message: "已清除本会话主题锚点",
+          variant: "info",
+          duration: 2000,
+        })
+        return
+      }
+      if (lower === "unlock") {
+        await rpc.clearFocus({ sessionID: rootID, unlockOnly: true })
+        context.ui.toast.show({
+          title: "Focus Anchor",
+          message: "已解锁主题，允许随新对话自动更新",
+          variant: "info",
+          duration: 2000,
+        })
+        return
+      }
+
+      await rpc.setFocus({ sessionID: rootID, topic: arg, lock: true })
+      context.ui.toast.show({
+        title: "Focus Anchor",
+        message: `已锁定主题：${truncate(arg, 48)}`,
+        variant: "success",
+        duration: 2500,
+      })
+    }
+
+    // 1. Bottom Recap & Focus Anchor bar right above the composer (`session.composer.top`)
+    const disposeComposerSlot = context.ui.slot({
+      append: "session.composer.top",
+      render: (props: { sessionID?: string }) => {
+        const rootID = createMemo(() => resolveRootID(resolveSessionID(props?.sessionID)))
+
+        createEffect(() => {
+          const rid = rootID()
+          if (rid) void fetchSnapshot(rid)
+        })
+
+        const st = createMemo(() => {
+          const rid = rootID()
+          return rid ? stateByRoot()[rid] : undefined
+        })
+
+        const cfg = createMemo(() => config())
+
+        const isEnabled = createMemo(() => cfg()?.enabled !== false)
+        const recapEnabled = createMemo(() => isEnabled() && cfg()?.recapEnabled !== false)
+        const focusEnabled = createMemo(() => isEnabled() && cfg()?.focusEnabled !== false)
+
+        const showFullRecap = createMemo(() => {
+          const s = st()
+          if (!s || !recapEnabled()) return false
+          if (s.running) return false
+          if (!s.latestRecap) return false
+          return !collapsed()
+        })
+
+        const showCompactStrip = createMemo(() => {
+          const s = st()
+          if (!s || !isEnabled()) return false
+          if (showFullRecap()) return false
+          if (s.running) {
+            return Boolean((focusEnabled() && s.anchor) || s.drift.status !== "unchecked")
+          }
+          if (collapsed() && recapEnabled() && s.latestRecap) return true
+          if (focusEnabled() && s.anchor?.locked) return true
+          return false
+        })
+
+        const borderColor = createMemo(() => {
+          const s = st()
+          const r = s?.latestRecap
+          if (r?.outcome === "failed" || r?.outcome === "interrupted" || s?.drift.status === "off-track") {
+            return "#EF4444"
+          }
+          if (r?.verifyStatus === "failed" || s?.drift.status === "warning" || r?.onTopic === false) {
+            return "#F59E0B"
+          }
+          return "#22C55E"
+        })
+
+        return (
+          <>
+            <Show when={showFullRecap() && st()?.latestRecap}>
+              {(recapAccessor) => {
+                const r = () => recapAccessor()
+                const s = () => st()!
+                const badge = () => {
+                  if (s().drift.status !== "unchecked") return driftBadge(s().drift.status)
+                  return r().onTopic
+                    ? { label: "✓ 贴合主题", color: "#22C55E" }
+                    : { label: "⚠ 疑似偏离", color: "#F59E0B" }
+                }
+
+                return (
+                  <box
+                    flexDirection="column"
+                    paddingLeft={1}
+                    paddingRight={1}
+                    marginBottom={1}
+                    border
+                    borderStyle="rounded"
+                    borderColor={borderColor()}
+                  >
+                    <box flexDirection="row" justifyContent="space-between">
+                      <text fg={borderColor()}>{recapMetaLine(r())}</text>
+                      <text fg={badge().color}>{`${badge().label}  [/recap]`}</text>
+                    </box>
+                    <text fg={context.theme.text.base}>{`  结论: ${r().summary}`}</text>
+                    <Show when={Boolean(r().changes)}>
+                      <text fg={context.theme.text.muted}>{`  变动: ${r().changes}`}</text>
+                    </Show>
+                    <Show when={Boolean(r().nextStep)}>
+                      <text fg="#F59E0B">{`  下步: ${r().nextStep}`}</text>
+                    </Show>
+                    <Show when={focusEnabled() && s().anchor}>
+                      {(anchorAccessor) => (
+                        <text fg={context.theme.text.muted}>
+                          {`  🎯 主题[${anchorAccessor().locked ? "已锁" : "自动"}]: ${truncate(
+                            anchorAccessor().topic,
+                            68,
+                          )}  (/focus)`}
+                        </text>
+                      )}
+                    </Show>
+                  </box>
+                )
+              }}
+            </Show>
+
+            <Show when={showCompactStrip() && st()}>
+              {(stateAccessor) => {
+                const s = () => stateAccessor()
+                const badge = () => driftBadge(s().drift.status)
+                const stripColor = () =>
+                  s().drift.status === "off-track"
+                    ? "#EF4444"
+                    : s().drift.status === "warning"
+                      ? "#F59E0B"
+                      : context.theme.text.muted
+
+                return (
+                  <box
+                    flexDirection="row"
+                    justifyContent="space-between"
+                    paddingLeft={1}
+                    paddingRight={1}
+                    marginBottom={1}
+                  >
+                    <text fg={stripColor()}>
+                      {s().running
+                        ? s().anchor
+                          ? `🎯 主题[${s().anchor!.locked ? "已锁" : "自动"}]: ${truncate(s().anchor!.topic, 58)}`
+                          : `🎯 执行守卫运行中`
+                        : s().latestRecap && collapsed()
+                          ? `◆ Recap (已折叠): ${truncate(s().latestRecap!.summary, 52)}`
+                          : s().anchor
+                            ? `🎯 主题[${s().anchor!.locked ? "已锁" : "自动"}]: ${truncate(s().anchor!.topic, 58)}`
+                            : ""}
+                    </text>
+                    <text fg={badge().color}>
+                      {s().running
+                        ? s().drift.reason
+                          ? `${badge().label}: ${truncate(s().drift.reason, 28)}`
+                          : `${badge().label}  [/focus]`
+                        : collapsed()
+                          ? `[/recap 展开]`
+                          : `[/focus]`}
+                    </text>
+                  </box>
+                )
+              }}
+            </Show>
+          </>
+        )
+      },
+    })
+
+    // 2. Full Recap History & Focus Anchor side panel (`session.panel`)
+    const disposePanelSlot = context.ui.slot({
+      append: "session.panel",
+      render: (panel: any) => (
+        <Show when={panel.name === PANEL_NAME}>
+          <RecapHistoryPanel
+            panel={panel}
+            rootID={resolveRootID(panel.sessionID)}
+            stateByRoot={stateByRoot}
+            historyByRoot={historyByRoot}
+            onRefresh={(rid) => void rpc.regenerateRecap({ sessionID: rid })}
+            onOpenFocus={() => void openFocusMenu()}
+          />
+        </Show>
+      ),
+    })
+
+    // 3. Register `/recap` and `/focus` zero-token TUI slash commands
+    const disposeAppSlot = context.ui.slot({
+      append: "app",
+      render: () => {
+        context.keymap.layer(() => ({
+          mode: "global",
+          priority: 10,
+          commands: [
+            {
+              id: "focus-recap.recap",
+              title: "切换底部 Recap 卡片 / 查看历史 (/recap [history|now])",
+              group: "Focus & Recap",
+              palette: true,
+              slash: { name: "recap", arguments: true },
+              run: (input) => void handleRecapCommand(input),
+            },
+            {
+              id: "focus-recap.focus",
+              title: "设置或管理会话主题锚点与防跑偏设置 (/focus [主题|clear])",
+              group: "Focus & Recap",
+              palette: true,
+              slash: { name: "focus", arguments: true },
+              run: (input) => void handleFocusCommand(input),
+            },
+          ],
+        }))
+        return null
+      },
+    })
+
+    return () => {
+      unsubState()
+      unsubConfig()
+      disposeComposerSlot()
+      disposePanelSlot()
+      disposeAppSlot()
+    }
+  },
+})
+
+function RecapHistoryPanel(props: {
+  panel: any
+  rootID: string | undefined
+  stateByRoot: () => Record<string, FocusRecapSessionState>
+  historyByRoot: () => Record<string, RecapEntryPayload[]>
+  onRefresh: (rootID: string) => void
+  onOpenFocus: () => void
+}) {
+  const context = usePlugin()
+  const state = createMemo(() => (props.rootID ? props.stateByRoot()[props.rootID] : undefined))
+  const history = createMemo(() => (props.rootID ? props.historyByRoot()[props.rootID] ?? [] : []))
+
+  context.keymap.layer(() => ({
+    commands: [
+      {
+        id: "focus-recap.panel.refresh",
+        bind: "r",
+        run: () => {
+          if (props.rootID) props.onRefresh(props.rootID)
+        },
+      },
+      {
+        id: "focus-recap.panel.focus",
+        bind: "f",
+        run: () => props.onOpenFocus(),
+      },
+      {
+        id: "focus-recap.panel.close",
+        bind: "q",
+        run: () => props.panel.close(),
+      },
+    ],
+  }))
+
+  onCleanup(() => {})
+
+  return (
+    <box flexDirection="column" padding={1} gap={1}>
+      <box flexDirection="row" justifyContent="space-between">
+        <text fg="#22C55E">{"◆ Focus & Recap 历史面板"}</text>
+        <text fg={context.theme.text.muted}>{"[r] 刷新总结  [f] 管理主题  [q] 关闭"}</text>
+      </box>
+
+      <box flexDirection="column" border borderStyle="rounded" paddingLeft={1} paddingRight={1}>
+        <text fg="#A78BFA">{"🎯 当前主题锚点 (Focus Anchor)"}</text>
+        <Show
+          when={state()?.anchor}
+          fallback={<text fg={context.theme.text.muted}>{"  暂未提取到主题锚点，使用 /focus <主题> 可手动锁定"}</text>}
+        >
+          {(anchorAccessor) => (
+            <>
+              <text fg={context.theme.text.base}>
+                {`  [${anchorAccessor().locked ? "已锁定" : "自动提取"}] ${anchorAccessor().topic}`}
+              </text>
+              <Show when={anchorAccessor().constraints.length > 0}>
+                <text fg={context.theme.text.muted}>
+                  {`  约束: ${anchorAccessor().constraints.join("；")}`}
+                </text>
+              </Show>
+              <Show when={anchorAccessor().outOfScope.length > 0}>
+                <text fg="#F59E0B">
+                  {`  不做: ${anchorAccessor().outOfScope.join("；")}`}
+                </text>
+              </Show>
+            </>
+          )}
+        </Show>
+      </box>
+
+      <text fg={context.theme.text.base}>{`最近执行总结 (${history().length})`}</text>
+      <Show
+        when={history().length > 0}
+        fallback={<text fg={context.theme.text.muted}>{"  暂无执行记录，完成一轮对话后将自动生成 Recap"}</text>}
+      >
+        <For each={history()}>
+          {(item) => (
+            <box flexDirection="column" border borderStyle="rounded" paddingLeft={1} paddingRight={1}>
+              <text fg={item.outcome === "failed" ? "#EF4444" : "#22C55E"}>{recapMetaLine(item)}</text>
+              <text fg={context.theme.text.base}>{`  结论: ${item.summary}`}</text>
+              <Show when={Boolean(item.changes)}>
+                <text fg={context.theme.text.muted}>{`  变动: ${item.changes}`}</text>
+              </Show>
+              <Show when={Boolean(item.nextStep)}>
+                <text fg="#F59E0B">{`  下步: ${item.nextStep}`}</text>
+              </Show>
+            </box>
+          )}
+        </For>
+      </Show>
+    </box>
+  )
+}
