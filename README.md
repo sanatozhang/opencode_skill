@@ -18,7 +18,13 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审
 - **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮），在 `/ab-config` 调高默认轮数也会立刻同步生效到当前会话
 - **零 KV Cache 失效**：Server/TUI 动态状态不污染双端 System Prompt Prefix
+- **并行多 Coder 防撞护栏**：同波次并发运行多个 `coder` 时，自动检测并拦截对同一文件的并发覆写，防止多分支改动互相覆盖
 - **主界面实时监控 + 自动 Watchdog**：输入框上方展示所有在跑子 Agent 的实时工具与健康度；15 秒巡检卡死/待授权子会话并自动唤醒 Architect 自愈
+- **推荐开启嵌套子代理深度**：如需启用 `coder` 交付前自动派发 `coder-review` 零上下文盲审，建议在 `~/.config/opencode/opencode.json` 中配置：
+  ```json
+  { "experimental": { "subagent_depth": 2 } }
+  ```
+  （未配置时插件会自动优雅降级为 Coder 本地 `git diff` 自检，不反复报错）
 - **极简命令面（3 个命令）**
   - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--new`/`-n` 新 Tab 开启下一个需求、`--rounds=1..5`、`--auto`/`--first-only`/`--confirm`、`--model-a=...`、`--model-b=...`），也支持自然语言自动触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）

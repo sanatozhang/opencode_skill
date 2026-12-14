@@ -32,7 +32,6 @@ const TRACKED_SUBAGENTS = new Set([
 const HARD_MIN_ROUNDS = 1
 const HARD_MAX_ROUNDS = 20
 const MAX_FRESH_CODER_REVIEWS_PER_ROUND = 2
-const IN_FLIGHT_TTL_MS = 30_000
 const MAX_RECENT_EVENTS = 25
 
 // Watchdog thresholds for automatic Architect self-check & recovery
@@ -353,9 +352,19 @@ function parseAllowedFilesFromPlan(planPath: string): string[] {
       const s = candidate.trim()
       if (!s || s.length > 260) return false
       if (/\s/.test(s)) return false
-      if (s.startsWith("http://") || s.startsWith("https://")) return false
+      if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("--")) return false
+      // Reject pure numbers / decimals / semver (e.g. "0.05", "1.2.3")
+      if (/^v?\d+(?:\.\d+)+$/.test(s)) return false
+      // Reject HTTP/API routes like "/ui", "/api/v1/foo", "/ui/assets/*" unless they are real FS roots
+      if (
+        s.startsWith("/") &&
+        !/^\/(?:Users|home|tmp|private|var|etc|opt|usr|srv|mnt|Volumes|workspace|app)\//.test(s)
+      ) {
+        return false
+      }
       if (/^(?:create|modify|delete|update|add|new|edit|read|run)$/i.test(s)) return false
-      return s.includes("/") || s.includes("*") || /\.[a-zA-Z0-9]{1,10}$/.test(s)
+      // Must either have a path separator or a realistic filename with alphabetic extension
+      return s.includes("/") || s.includes("*") || /[a-zA-Z0-9_-]+\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(s)
     }
 
     for (const line of lines) {
@@ -652,7 +661,7 @@ function buildCoderInstructions(config: ABConfig): string {
   return `You are the Coder subagent (Model B) in an A/B collaboration workflow. Work naturally and efficiently like a full-capability coding agent while executing the Architect's plan.
 
 ### How to Work Fast & Cleanly
-- **Read in parallel, edit cleanly**: Read the plan and target files first using parallel \`read\`/\`grep\`/\`glob\` calls (avoid slicing files via \`shell: sed -n\`). Combine adjacent edits in the same file into larger \`edit\` calls (or \`write\` for new files) to minimize round-trips.
+- **Read in parallel, edit cleanly**: Batch independent read-only calls (\`read\`/\`grep\`/\`glob\`) in parallel in a single step instead of one-by-one (avoid slicing files via \`shell: sed -n\`). Before calling \`edit\` on lines you have not read recently, \`read\` the exact target slice first to avoid \`oldString\` mismatch retries; combine adjacent edits in the same file into larger \`edit\` calls (or \`write\` for new files).
 - **Respect module boundaries**: Stick to your assigned scope/files (especially when other coders may be running in parallel on separate modules — never touch another module's files). Never leave unfinished placeholders (\`// ... rest\`, \`TODO: implement\`, \`NotImplementedError\`).
 - **On follow-up rounds**: Resolve every numbered review item (\`[R2-1]\`, \`[R2-2]\`, ...) cleanly without breaking prior work.
 
@@ -870,33 +879,7 @@ export default Plugin.define({
       return config
     }
 
-    const inFlightTimestamps = new Map<string, number[]>()
-    const getActiveInFlight = (sessionID: string): number => {
-      const now = Date.now()
-      const list = (inFlightTimestamps.get(sessionID) ?? []).filter(
-        (ts) => now - ts < IN_FLIGHT_TTL_MS,
-      )
-      if (list.length === 0) inFlightTimestamps.delete(sessionID)
-      else inFlightTimestamps.set(sessionID, list)
-      return list.length
-    }
-    const pushInFlight = (sessionID: string): void => {
-      const now = Date.now()
-      const list = (inFlightTimestamps.get(sessionID) ?? []).filter(
-        (ts) => now - ts < IN_FLIGHT_TTL_MS,
-      )
-      list.push(now)
-      inFlightTimestamps.set(sessionID, list)
-    }
-    const popInFlight = (sessionID: string): void => {
-      const list = inFlightTimestamps.get(sessionID)
-      if (!list || list.length <= 1) inFlightTimestamps.delete(sessionID)
-      else {
-        list.shift()
-        inFlightTimestamps.set(sessionID, list)
-      }
-    }
-
+    const localDir = path.resolve(ctx.location.directory)
     const coderAudits = new Map<string, CoderAudit>()
     const latestCoderByParent = new Map<string, string>()
 
@@ -909,7 +892,13 @@ export default Plugin.define({
     const lastHeartbeatEmitAt = new Map<string, number>()
     const sessionMetaCache = new Map<
       string,
-      { agent?: string; parentID?: string; rootSessionID?: string; model?: string }
+      {
+        agent?: string
+        parentID?: string
+        rootSessionID?: string
+        directory?: string
+        model?: string
+      }
     >()
 
     const rpcReg = await ctx.rpc.register(ABModeRpc, {
@@ -1108,23 +1097,31 @@ export default Plugin.define({
     }
 
     /**
-     * Resolve agent, parentID, rootSessionID (walking up grandparent for coder-review), and model.
+     * Resolve agent, parentID, rootSessionID (walking up grandparent for coder-review), directory, and model.
      */
     const resolveSessionMeta = async (
       sessionID: string,
-    ): Promise<{ agent?: string; parentID?: string; rootSessionID: string; model?: string }> => {
+    ): Promise<{
+      agent?: string
+      parentID?: string
+      rootSessionID: string
+      directory?: string
+      model?: string
+    }> => {
       const cached = sessionMetaCache.get(sessionID)
       if (cached?.agent && cached.rootSessionID) {
         return {
           agent: cached.agent,
           parentID: cached.parentID,
           rootSessionID: cached.rootSessionID,
+          directory: cached.directory,
           model: cached.model,
         }
       }
 
       let agent: string | undefined
       let parentID: string | undefined
+      let directory: string | undefined
       let model: string | undefined
       let rootSessionID = sessionID
 
@@ -1134,11 +1131,13 @@ export default Plugin.define({
           | {
               agent?: string
               parentID?: string
+              directory?: string
               model?: { providerID?: string; id?: string }
             }
           | undefined
         agent = info?.agent
         parentID = info?.parentID
+        directory = info?.directory
         if (info?.model?.providerID && info?.model?.id) {
           model = `${info.model.providerID}/${info.model.id}`
         }
@@ -1149,7 +1148,10 @@ export default Plugin.define({
         while (cursor && hops < 4) {
           rootSessionID = cursor
           const pResp = await ctx.session.get({ sessionID: cursor })
-          const pInfo = ((pResp as any)?.data ?? pResp) as { parentID?: string } | undefined
+          const pInfo = ((pResp as any)?.data ?? pResp) as
+            | { parentID?: string; directory?: string }
+            | undefined
+          if (!directory && pInfo?.directory) directory = pInfo.directory
           cursor = pInfo?.parentID
           hops += 1
         }
@@ -1157,9 +1159,18 @@ export default Plugin.define({
         // Non-fatal.
       }
 
-      const result = { agent, parentID, rootSessionID, model }
+      const result = { agent, parentID, rootSessionID, directory, model }
       if (agent) sessionMetaCache.set(sessionID, result)
       return result
+    }
+
+    const isOwnedByThisLocation = (meta: { directory?: string }): boolean => {
+      if (!meta.directory) return true
+      try {
+        return path.resolve(meta.directory) === localDir
+      } catch {
+        return meta.directory === ctx.location.directory
+      }
     }
 
     const upsertLiveActivity = async (
@@ -1459,6 +1470,7 @@ export default Plugin.define({
           { action: "subagent", resource: "*", effect: "deny" },
           { action: "subagent", resource: "explore", effect: "allow" },
           { action: "subagent", resource: CODER_AGENT_ID, effect: "allow" },
+          { action: "subagent", resource: CODER_REVIEW_AGENT_ID, effect: "allow" },
           { action: "subagent", resource: ARCHITECT_REVIEW_AGENT_ID, effect: "allow" },
         ]
       })
@@ -1699,7 +1711,9 @@ export default Plugin.define({
         if (!sessionID) return
 
         const sessionResp = await ctx.session.get({ sessionID })
-        const currentAgent = (sessionResp as any)?.data?.agent ?? (sessionResp as any)?.agent
+        const sessionInfo = ((sessionResp as any)?.data ?? sessionResp) as any
+        if (!isOwnedByThisLocation({ directory: sessionInfo?.directory })) return
+        const currentAgent = sessionInfo?.agent
 
         // (a) Already in Architect mode -> user instructions ALWAYS take priority over round soft cap
         if (currentAgent === ARCHITECT_AGENT_ID) {
@@ -1796,6 +1810,9 @@ export default Plugin.define({
     await ctx.permission.hook("evaluate", async (event) => {
       try {
         refreshConfigFromDisk()
+        const permMeta = await resolveSessionMeta(event.sessionID)
+        if (!isOwnedByThisLocation(permMeta)) return
+
         if (event.action === "subagent" && event.resources.includes(CODER_AGENT_ID)) {
           const state = await getSessionState(event.sessionID)
           // Honor any raised global defaultRounds immediately (never hold stale lower cap!)
@@ -1827,6 +1844,45 @@ export default Plugin.define({
             event.message = `[ab-mode] 本轮已达到 ${CODER_REVIEW_AGENT_ID} 盲审上限（${MAX_FRESH_CODER_REVIEWS_PER_ROUND} 次）。请确认验证通过后直接向 Architect 汇报。`
           }
           return
+        }
+
+        // Parallel Multi-Coder Conflict Guard: prevent two simultaneously running sibling coders
+        // in the same root session from overwriting each other's modified files!
+        if (event.agent === CODER_AGENT_ID && event.action === "edit") {
+          const workdir = ctx.location.directory
+          const myRoot = permMeta.rootSessionID
+          for (const [siblingID, siblingLive] of liveStates.entries()) {
+            if (
+              siblingID === event.sessionID ||
+              siblingLive.status !== "running" ||
+              siblingLive.agent !== CODER_AGENT_ID ||
+              siblingLive.rootSessionID !== myRoot
+            ) {
+              continue
+            }
+            const siblingAudit = coderAudits.get(siblingID)
+            if (!siblingAudit || siblingAudit.editedFiles.size === 0) continue
+            const conflicts = event.resources.filter((res) =>
+              siblingAudit.editedFiles.has(canonicalPath(res, workdir)),
+            )
+            if (conflicts.length > 0) {
+              const pretty = conflicts.map((f) => displayPath(canonicalPath(f, workdir), workdir))
+              event.effect = "deny"
+              event.message = `[ab-mode PARALLEL CONFLICT GUARD] 拒绝并发覆写文件：${pretty.join(
+                ", ",
+              )}。同波次另一个仍在运行的并发 Coder（${siblingID}${
+                siblingLive.taskLabel ? ` · ${siblingLive.taskLabel}` : ""
+              }）已修改该文件。为防止相互覆盖，请勿触碰该文件，并在返回结果的 Blockers 中说明需要 Architect 协调合并。`
+              void upsertLiveActivity(event.sessionID, {
+                event: {
+                  time: Date.now(),
+                  kind: "warn",
+                  label: `并发冲突拦截: ${pretty.join(", ")}`,
+                },
+              })
+              return
+            }
+          }
         }
 
         if (config.strictScope && event.agent === CODER_AGENT_ID && event.action === "edit") {
@@ -1894,6 +1950,7 @@ export default Plugin.define({
 
         // Stream live tool-start event if this is a tracked subagent session
         const meta = await resolveSessionMeta(sessionID)
+        if (!isOwnedByThisLocation(meta)) return
         if (meta.agent && TRACKED_SUBAGENTS.has(meta.agent)) {
           const actionLabel = formatToolAction(toolName, event?.input, ctx.location.directory)
           const timeoutMs =
@@ -1942,8 +1999,6 @@ export default Plugin.define({
 
         if (targetAgent !== CODER_AGENT_ID) return
 
-        pushInFlight(sessionID)
-
         const state = await getSessionState(sessionID)
         const promptText = String(event?.input?.prompt ?? "")
         const detectedPlan = extractPlanPathFromPrompt(promptText, ctx.location.directory)
@@ -1982,16 +2037,30 @@ export default Plugin.define({
       try {
         const sessionID: string | undefined = event?.sessionID ?? event?.context?.sessionID
         if (!sessionID) return
+        const hookMeta = await resolveSessionMeta(sessionID)
+        if (!isOwnedByThisLocation(hookMeta)) return
         const toolName = String(event?.tool ?? "")
 
-        // (a) Architect dispatched `coder` / `architect-review` subagent
+        // (a) Architect / Coder dispatched a tracked subagent
         if (toolName === "subagent" && TRACKED_SUBAGENTS.has(String(event?.input?.agent ?? ""))) {
           const targetAgent = String(event.input.agent)
-          if (targetAgent === CODER_AGENT_ID) {
-            popInFlight(sessionID)
-          }
 
-          if (event?.status !== "completed") return
+          if (event?.status !== "completed") {
+            // Graceful fallback when OpenCode host has default `experimental.subagent_depth = 1`
+            // and Coder tries to spawn nested `coder-review` (depth 2):
+            const errText = JSON.stringify(event?.error ?? event?.result ?? "")
+            if (
+              targetAgent === CODER_REVIEW_AGENT_ID &&
+              /subagent[_\s-]*depth/i.test(errText) &&
+              event?.result
+            ) {
+              appendResultNote(
+                event.result,
+                `[ab-mode] 当前宿主未开启嵌套子代理深度（需在 opencode.json 中配置 "experimental": { "subagent_depth": 2 }）。请勿重复重试 \`${CODER_REVIEW_AGENT_ID}\`，直接结合你的验证结果与 \`git diff\` 完成全面自查后向 Architect 汇报即可。`,
+              )
+            }
+            return
+          }
 
           const childSessionID = extractSessionIDFromResult(event.result)
           const taskLabel =
@@ -2201,6 +2270,8 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event: any) => {
       try {
         if (event?.agent && TRACKED_SUBAGENTS.has(event.agent)) {
+          const cMeta = await resolveSessionMeta(event.sessionID)
+          if (!isOwnedByThisLocation(cMeta)) return
           void upsertLiveActivity(event.sessionID, {
             agent: event.agent,
             status: "running",
@@ -2229,8 +2300,15 @@ export default Plugin.define({
             if (evType === "session.agent.selected") {
               const sid = data.sessionID as string | undefined
               if (!sid) continue
+              const selMeta = await resolveSessionMeta(sid)
+              if (!isOwnedByThisLocation(selMeta)) continue
+              refreshConfigFromDisk()
               if (data.agent === ARCHITECT_AGENT_ID) {
                 const state = await getSessionState(sid)
+                if (config.defaultRounds > state.maxRounds) {
+                  state.maxRounds = config.defaultRounds
+                  await saveSessionState(sid, state)
+                }
                 const targetSpec = state.modelAOverride ?? config.modelA
                 const targetRef = parseModelRef(targetSpec)
                 if (targetRef) {
@@ -2483,7 +2561,7 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
       editor.add({
         name: "ab",
         description:
-          "进入 A/B 双模型模式：/ab [--new|-n] [--auto|--first-only|--confirm] [--rounds=1..5] [--model-a=...] [--model-b=...] [任务]",
+          "进入 A/B 双模型模式：/ab [--new|-n] [--auto|--first-only|--confirm] [--rounds=1..20] [--model-a=...] [--model-b=...] [任务]",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseABCommandArgs(prompt.text ?? "")
           if (parsed.errors.length > 0) {
