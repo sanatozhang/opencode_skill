@@ -29,6 +29,7 @@ export interface ABSubagentLiveState {
 
 export interface ABConfigPayload {
   language: "zh" | "en"
+  effort: "low" | "medium" | "high"
   modelA: string
   modelB: string
   planReviewModel: string
@@ -115,6 +116,7 @@ const ConfigSchema = {
   type: "object",
   properties: {
     language: { type: "string", enum: ["zh", "en"] },
+    effort: { type: "string", enum: ["low", "medium", "high"] },
     modelA: { type: "string" },
     modelB: { type: "string" },
     planReviewModel: { type: "string" },
@@ -129,6 +131,7 @@ const ConfigSchema = {
   },
   required: [
     "language",
+    "effort",
     "modelA",
     "modelB",
     "planReviewModel",
@@ -215,6 +218,7 @@ export const ABModeRpc = Rpc.define({
         properties: {
           sessionID: { type: "string" },
           language: { type: "string", enum: ["zh", "en"] },
+          effort: { type: "string", enum: ["low", "medium", "high"] },
           modelA: { type: "string" },
           modelB: { type: "string" },
           planReviewModel: { type: "string" },

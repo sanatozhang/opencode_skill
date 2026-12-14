@@ -454,3 +454,86 @@ export function readPlanFile(planPath: string): string {
     return ""
   }
 }
+
+// ---------------------------------------------------------------------------
+// Effort levels (verification intensity + model reasoning variant presets)
+// ---------------------------------------------------------------------------
+
+export type ABEffort = "low" | "medium" | "high"
+
+export interface ABEffortPreset {
+  planReviewMode: "off" | "auto" | "always"
+  freshCoderReview: boolean
+  reviewMode: "stateful" | "hybrid" | "fresh"
+  /** Default reasoning/thinking variant applied ONLY when the configured model has no explicit `#variant`. */
+  modelAVariant: "low" | "medium" | "high"
+  modelBVariant: "low" | "medium" | "high"
+  reviewVariant: "low" | "medium" | "high"
+  /** Max LLM turns for read-only blind reviewers before appending a hard converge-now budget nudge. */
+  reviewStepBudget: number
+}
+
+export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
+  low: {
+    planReviewMode: "off",
+    freshCoderReview: false,
+    reviewMode: "stateful",
+    modelAVariant: "low",
+    modelBVariant: "low",
+    reviewVariant: "low",
+    reviewStepBudget: 6,
+  },
+  medium: {
+    planReviewMode: "auto",
+    freshCoderReview: false,
+    reviewMode: "hybrid",
+    modelAVariant: "medium",
+    // Keep Coder at `medium` (NOT `low`) so implementation accuracy & plan fidelity never regress.
+    modelBVariant: "medium",
+    reviewVariant: "low",
+    reviewStepBudget: 7,
+  },
+  high: {
+    planReviewMode: "always",
+    freshCoderReview: true,
+    reviewMode: "hybrid",
+    modelAVariant: "high",
+    modelBVariant: "medium",
+    reviewVariant: "medium",
+    reviewStepBudget: 11,
+  },
+}
+
+export function parseEffort(val: unknown): ABEffort | undefined {
+  if (typeof val !== "string") return undefined
+  const lower = val.trim().toLowerCase()
+  if (lower === "low" || lower === "fast" || lower === "quick") return "low"
+  if (lower === "medium" || lower === "med" || lower === "normal" || lower === "balanced" || lower === "default") {
+    return "medium"
+  }
+  if (lower === "high" || lower === "thorough" || lower === "deep" || lower === "strict" || lower === "full") {
+    return "high"
+  }
+  return undefined
+}
+
+/**
+ * Append `#variant` to a `provider/model` spec ONLY when the spec does not already carry an explicit `#variant`.
+ * User-specified variants (e.g. `google/gemini-2.5-pro#xhigh`) are always preserved untouched.
+ */
+export function applyDefaultVariant(modelSpec: string, variant: string | undefined): string {
+  const trimmed = modelSpec.trim()
+  if (!trimmed || !variant) return trimmed
+  const slashIdx = trimmed.indexOf("/")
+  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return trimmed
+  if (trimmed.includes("#")) return trimmed
+  return `${trimmed}#${variant.trim()}`
+}
+
+export function formatDurationMs(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  return `${min}m${rem < 10 ? "0" : ""}${rem}s`
+}

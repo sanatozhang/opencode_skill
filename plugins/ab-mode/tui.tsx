@@ -77,11 +77,22 @@ function planReviewModeLabel(mode: string, lang: ABLang): string {
   if (lang === "en") {
     if (mode === "always") return "always (blind review every plan)"
     if (mode === "off") return "off (skip blind plan review)"
-    return "auto (trigger if ≥100 effective code lines)"
+    return "auto (trigger if ≥150 effective code lines)"
   }
   if (mode === "always") return "always (每次方案必审)"
   if (mode === "off") return "off (关闭方案盲审)"
-  return "auto (有效代码改动 ≥100 行自动盲审)"
+  return "auto (有效代码改动 ≥150 行自动盲审)"
+}
+
+function effortLabel(effort: string, lang: ABLang): string {
+  if (lang === "en") {
+    if (effort === "low") return "low (fast track — no blind reviews)"
+    if (effort === "high") return "high (full blind reviews — major designs)"
+    return "medium (default — fast everyday balance)"
+  }
+  if (effort === "low") return "low (极速模式 · 无盲审)"
+  if (effort === "high") return "high (全量严检 · 重大设计/高风险)"
+  return "medium (默认 · 日常快速平衡)"
 }
 
 export default Plugin.define({
@@ -332,6 +343,18 @@ export default Plugin.define({
           category: string
         }> = [
           {
+            title: L(
+              `验证强度 (effort): ${effortLabel(c.effort, curLang)}`,
+              `Verification Effort: ${effortLabel(c.effort, curLang)}`,
+            ),
+            value: "effort",
+            description: L(
+              "一键联动盲审开关、步数预算与模型思考档位（low 极速 / medium 日常默认 / high 全量严检）",
+              "Preset for blind reviews, step budgets & model thinking variants (low / medium / high)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
+          },
+          {
             title: `语言 / Language: ${curLang === "en" ? "English (en)" : "中文 (zh)"}`,
             value: "language",
             description: L(
@@ -538,6 +561,64 @@ export default Plugin.define({
         })
         if (!choice) return
 
+        if (choice === "effort") {
+          const picked = await context.ui.dialog.select({
+            title: L("选择验证强度 (effort — 一键联动盲审与思考档位)", "Select Verification Effort"),
+            current: c.effort,
+            options: [
+              {
+                title: L(
+                  "medium — 日常默认（推荐：无嵌套 coder-review，Model B 保持 medium 精度）",
+                  "medium — Everyday Default (Recommended: fast, Coder keeps medium accuracy)",
+                ),
+                value: "medium",
+                description: L(
+                  "方案盲审按需(≥150行) · 关 coder-review · 轻量 hybrid 验收 · 重大设计自动升 high",
+                  "planReview=auto (≥150L) · freshCoderReview=off · light hybrid · auto-escalates on major designs",
+                ),
+              },
+              {
+                title: L(
+                  "low — 极速模式（小修/明确单点改动，跳过全部盲审）",
+                  "low — Fast Track (Small edits, skip all blind reviews)",
+                ),
+                value: "low",
+                description: L(
+                  "planReview=off · freshCoderReview=off · stateful 验收 · 精简 4 节方案",
+                  "planReview=off · freshCoderReview=off · stateful review · compact 4-section plan",
+                ),
+              },
+              {
+                title: L(
+                  "high — 全量严检（重大架构设计 / 不可逆迁移 / 高风险崩溃）",
+                  "high — Full Thorough Checks (Major design / risky changes)",
+                ),
+                value: "high",
+                description: L(
+                  "方案双盲审必跑 · 开 coder-review · 终审 architect-review · 附步数刹车防发散",
+                  "planReview=always · freshCoderReview=on · blind final review + step-budget brakes",
+                ),
+              },
+            ],
+          })
+          if (picked && picked !== c.effort) {
+            await rpc.updateConfig({
+              ...(sessionID ? { sessionID } : {}),
+              effort: picked as "low" | "medium" | "high",
+            })
+            context.ui.toast.show({
+              title: "A/B Config",
+              message: L(
+                `验证强度已切换为 ${picked}（已联动更新盲审策略与当前会话）`,
+                `Effort switched to ${picked} (synced review presets & active session)`,
+              ),
+              variant: "success",
+              duration: 2600,
+            })
+          }
+          continue
+        }
+
         if (choice === "language") {
           const picked = await context.ui.dialog.select({
             title: "选择插件语言 / Select Plugin Language",
@@ -627,11 +708,11 @@ export default Plugin.define({
             current: c.planReviewMode,
             options: [
               {
-                title: L("auto — 有效代码改动 ≥100 行自动盲审（推荐）", "auto — trigger if ≥100 effective lines (Recommended)"),
+                title: L("auto — 有效代码改动 ≥150 行自动盲审（推荐）", "auto — trigger if ≥150 effective lines (Recommended)"),
                 value: "auto",
                 description: L(
-                  "排除格式化/注释/空行后 <100 行的小改动自动跳过；≥100 行或高风险方案自动跑盲审",
-                  "Skip small edits (<100 effective lines excl. formatting/comments); auto-run on ≥100 lines",
+                  "排除格式化/注释/空行后 <150 行的日常改动自动跳过；≥150 行或高风险方案自动跑盲审",
+                  "Skip routine edits (<150 effective lines excl. formatting/comments); auto-run on ≥150 lines",
                 ),
               },
               {
@@ -891,6 +972,7 @@ export default Plugin.define({
 
         if (choice === "session:status" && s) {
           const lines = [
+            `验证强度 (effort): ${c.effort}`,
             `Model A: ${c.modelA} (codeReview=${c.reviewMode}, planApproval=${c.planApproval})`,
             `Model B: ${c.modelB} (freshCoderReview=${c.freshCoderReview ? "开" : "关"})`,
             `方案盲审: mode=${c.planReviewMode} · ${

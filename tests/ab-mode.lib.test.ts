@@ -1,13 +1,17 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
+  EFFORT_PRESETS,
+  applyDefaultVariant,
   classifyExitCode,
   extractSessionIDFromText,
+  formatDurationMs,
   isSessionIDLike,
   isVerifyCommand,
   isWriteShellCommand,
   matchPlanVerifyCommand,
   parseAllowedFilesFromPlanContent,
+  parseEffort,
   parseRoundDirective,
   parseVerifyCommandsFromPlanContent,
   TEMP_WRITE_ROOTS,
@@ -187,4 +191,42 @@ test("plan prose in backticks is not a verification command", () => {
 - Touch \`src/a.ts\` only
 `
   assert.deepEqual(parseVerifyCommandsFromPlanContent(plan), ["npm test", "./scripts/repro.sh"])
+})
+
+test("effort parsing and preset guarantees", () => {
+  assert.equal(parseEffort("low"), "low")
+  assert.equal(parseEffort("fast"), "low")
+  assert.equal(parseEffort("medium"), "medium")
+  assert.equal(parseEffort("balanced"), "medium")
+  assert.equal(parseEffort("high"), "high")
+  assert.equal(parseEffort("thorough"), "high")
+  assert.equal(parseEffort("invalid"), undefined)
+
+  // Medium keeps Coder at medium accuracy (NOT low) while disabling redundant coder-review
+  assert.equal(EFFORT_PRESETS.medium.modelBVariant, "medium")
+  assert.equal(EFFORT_PRESETS.medium.freshCoderReview, false)
+  assert.equal(EFFORT_PRESETS.medium.planReviewMode, "auto")
+  // High enables full blind checks
+  assert.equal(EFFORT_PRESETS.high.planReviewMode, "always")
+  assert.equal(EFFORT_PRESETS.high.freshCoderReview, true)
+  assert.equal(EFFORT_PRESETS.high.modelBVariant, "medium")
+  // Low skips all blind checks
+  assert.equal(EFFORT_PRESETS.low.planReviewMode, "off")
+  assert.equal(EFFORT_PRESETS.low.freshCoderReview, false)
+  assert.equal(EFFORT_PRESETS.low.reviewMode, "stateful")
+})
+
+test("applyDefaultVariant preserves user explicit #variant and appends default otherwise", () => {
+  assert.equal(applyDefaultVariant("google/gemini-2.5-pro", "medium"), "google/gemini-2.5-pro#medium")
+  assert.equal(applyDefaultVariant("google/gemini-2.5-pro#xhigh", "low"), "google/gemini-2.5-pro#xhigh")
+  assert.equal(applyDefaultVariant("deepseek/deepseek-chat", undefined), "deepseek/deepseek-chat")
+  assert.equal(applyDefaultVariant("", "low"), "")
+  assert.equal(applyDefaultVariant("invalid-no-slash", "low"), "invalid-no-slash")
+})
+
+test("formatDurationMs formats seconds and minutes cleanly", () => {
+  assert.equal(formatDurationMs(0), "0s")
+  assert.equal(formatDurationMs(42_000), "42s")
+  assert.equal(formatDurationMs(65_000), "1m05s")
+  assert.equal(formatDurationMs(600_000), "10m00s")
 })

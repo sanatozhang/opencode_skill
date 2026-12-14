@@ -19,9 +19,11 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - `coder`（子 Agent，Model B）：全能力编码与 Bug 修复执行，支持大 Plan 按互斥文件归属**多 Coder 并发**（同波次只计 1 轮），交付前完成复现/回归验证 + diff 检查 + 自我反思
   - `coder-review`（子 Agent，Model B 零上下文盲审）：只读独立复查改动与计划一致性
   - `architect-review`（子 Agent，Model A 零上下文盲审）：`hybrid` / `fresh` 模式下对关键代码改动做无偏盲审与独立重验
-- **方案双盲审默认 `A + B`，Model C 可选接入 & 阈值防打扰**
-  - `hybrid` 代码评审：Model A 先做有状态评审；仅当改动有风险（≥3 文件 / 约 ≥150 行、并发/安全/schema/迁移/公共 API、第 2 轮及以后，或审计显示验证缺失/失败/UNKNOWN）时才额外派发零上下文 `architect-review`，小而已验证的改动直接 PASS，节省 Model A 费用
-  - 默认 `planReviewMode: "auto"`：预估**有效代码改动（排除格式化、空行、注释、样板代码）< 100 行**且无高风险架构/数据变更时自动跳过，避免小改动频繁触发；≥ 100 行自动并发派发双盲审（1 轮封顶），Architect 过滤越界建议并修订后再交给人工终审
+- **分级验证强度（`effort`: `low` / `medium` / `high`）+ 硬加速护栏**
+  - **`medium`（默认 · 日常一般任务）**：小改动写精简 4 节方案，跳过多余方案盲审（≥ 150 行有效代码或跨模块契约才触发）、关闭嵌套 `coder-review`、Model A 直接看 `git diff` + 客观审计验收（仅 ≥ 6 文件 / ≥ 300 行 / 并发安全迁移 / 审计异常才拉 `architect-review`），同时 **Model B `coder` 保持 `#medium` 思考精度不降智**；重大设计（≥ 300 行 / ≥ 8 文件 / 不可逆迁移安全边界 / 未复现 `Hypothesis` 崩溃）自动升档 `high` 并 1 行告知
+  - **`low`（极速模式）**：`/ab --low`（别名 `--fast`），跳过全部盲审，纯 A→B→A 闭环
+  - **`high`（全量严检）**：`/ab --high` 或对话说「开 high 全面检查」，开启方案双盲审 + `coder-review` + 终审 `architect-review`；Round 2+ 局部小修自动定向降档不重跑大体检
+  - **插件级硬加速护栏**：只读盲审按 distinct LLM turns 执行**步数预算刹车**（`low`=6 / `medium`=7 / `high`=11 轮，尾部追加零 KV Cache 破坏）+ **防重复全量测试拦截**（Coder 客观审计已证实最后编辑后全部测试 PASS 时，禁止盲审重复跑测试循环）；Coder 审计附带真实耗时、LLM 轮次与工具并行度遥测
   - 默认 `planReviewModel: ""`（不启用第三模型，仅用 `A + B`）；在 `/ab-config` 配置 Model C 或在对话框直接指定（如「用某模型做 C 加强 review」）后自动切为 **`C + B`**（始终保持 2 份评审意见不混乱）
 - **对话框实时配置覆盖（仅限当前 Session，不改全局配置）**
   - 通过内置 `ab_update_config` 工具，用户在聊天输入框直接说「用 `<model>` 做 C 模型加强 review」「恢复默认 A+B」「这次方案跑盲审 / 跳过方案盲审」「切到全自动」「开启严格白名单」「最大轮数调到 8」等，均**当轮实时生效且严格限定在当前 Session 内**，绝不修改全局 `~/.config/opencode/ab-mode.json` 或影响其他 Tab（修改全局默认请走 `/ab-config`）
@@ -37,7 +39,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   ```
   （未配置时插件会自动优雅降级为 Coder 本地 `git diff` 自检，不反复报错）
 - **极简命令面（3 个命令）**
-  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
+  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--low`/`--fast`/`--medium`/`--high` 验证强度、`--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）
   - `/ab-watch`：开关实时子 Agent 日志分屏（快捷键 `j` 跳入、`k` 中断、`f` 全屏、`q` 关闭）
 
