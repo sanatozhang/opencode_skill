@@ -17,24 +17,29 @@ import {
  * Works globally across BOTH normal sessions (`build`, `plan`, etc.) AND A/B mode
  * (`architect` + `coder` / `coder-review` / `architect-review` subagents):
  *
- *   1. Persistent Focus Anchor:
- *      - Automatically distills (or lets the user lock via `/focus`) the discussed
- *        Core Topic, Constraints, and Out-of-Scope boundaries.
+ *   1. Persistent Context-Aware Focus Anchor:
+ *      - Automatically distills (from session title, recent turns, latest recap, and A/B plan files)
+ *        or lets the user lock via `/focus` the Core Topic, Constraints, and Out-of-Scope boundaries.
  *      - Injects via `session.instructions.entry` (KV-cache friendly, survives `/compact`)
- *        and automatically propagates into child subagents (including A/B mode Coder/Reviewer).
+ *        and propagates automatically into child subagents (including A/B mode Coder/Reviewer).
  *   2. Execution Drift Guard:
  *      - Periodically checks multi-step tool trajectories & file edits against the Focus Anchor
  *        using an out-of-band lightweight model call (zero main-session history pollution).
  *      - Stays silent when aligned; appends a KV-cache-safe trailing correction nudge only on drift.
  *   3. Bottom Execution Recap:
  *      - When any root session finishes a turn, computes instant hard telemetry (duration, edited
- *        files, verification status, subagents used) + an out-of-band concise summary pushed to TUI.
+ *        files excluding temp scratch, verification status, subagents used) + an out-of-band concise
+ *        summary with `waitingForUser` detection pushed to TUI.
+ *   4. Multi-Location Ownership Isolation:
+ *      - Each plugin instance strictly handles only sessions belonging to `ctx.location.directory`,
+ *        eliminating duplicate LLM calls and cross-instance state races.
  */
 
 const PLUGIN_ID = "focus-recap"
 const INSTRUCTION_ENTRY_KEY = "focus-anchor"
 const CONFIG_DIR = path.join(os.homedir(), ".config", "opencode")
 const CONFIG_FILE = path.join(CONFIG_DIR, "focus-recap.json")
+const PLAN_DIR = path.join(os.homedir(), ".opencode", "plan")
 
 const MAX_HISTORY_ITEMS = 10
 const MAX_RECENT_ACTIONS = 16
@@ -67,6 +72,7 @@ interface TurnTracker {
   stepsSinceDriftCheck: number
   driftChecksDone: number
   lastDriftCheckAt: number
+  lastLiveEmitAt: number
   editedFiles: Set<string>
   verifyCommands: Array<{ cmd: string; passed: boolean }>
   subagentCounts: Map<string, number>
@@ -79,6 +85,8 @@ interface TurnTracker {
 interface SessionMeta {
   parentID: string | null
   rootSessionID: string
+  directory: string | null
+  title: string
   agent: string
   model?: { providerID: string; id: string }
   fetchedAt: number
@@ -88,7 +96,7 @@ const TRIVIAL_PROMPT_RE =
   /^(?:ok|okay|yes|yep|yeah|sure|go|continue|done|lgtm|approved|y|n|no|1|2|3|好|好的|行|可以|同意|继续|开始|按推荐|按这个来|没问题|确认|是的|对|嗯|谢谢|thanks|thx)[\s!！。.?？,，]*$/i
 
 const VERIFY_CMD_RE =
-  /\b(pytest|unittest|jest|vitest|mocha|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|cargo\s+test|go\s+test|swift\s+test|gradle\w*\s+.*test|mvn\s+test|tsc\b|eslint\b|ruff\b|mypy\b|flake8\b|lint-imports|npm\s+run\s+(?:build|lint|typecheck|check|test)|pnpm\s+(?:build|lint|typecheck|test)|cargo\s+(?:check|clippy|build)|go\s+(?:build|vet)|xcodebuild)\b/i
+  /\b(pytest|unittest|jest|vitest|mocha|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|cargo\s+test|go\s+test|swift\s+test|gradle\w*\s+.*test|mvn\s+test|tsc\b|eslint\b|ruff\b|mypy\b|flake8\b|lint-imports|npm\s+run\s+(?:build|lint|typecheck|check|test)|pnpm\s+(?:build|lint|typecheck|test)|cargo\s+(?:check|clippy|build)|go\s+(?:build|vet)|xcodebuild|assert\b|curl\b.*health|launchctl\s+list)\b/i
 
 function loadConfig(): FocusRecapConfigPayload {
   try {
@@ -168,6 +176,48 @@ function normalizeStringArray(val: unknown, maxItems: number, maxLen: number): s
   return out
 }
 
+function normalizeRecapEntry(raw: any): RecapEntryPayload | null {
+  if (!raw || typeof raw !== "object" || typeof raw.id !== "string") return null
+  return {
+    id: raw.id,
+    completedAt: typeof raw.completedAt === "number" ? raw.completedAt : Date.now(),
+    durationMs: typeof raw.durationMs === "number" ? raw.durationMs : 0,
+    outcome:
+      raw.outcome === "failed" || raw.outcome === "interrupted" ? raw.outcome : "succeeded",
+    summary: typeof raw.summary === "string" ? raw.summary : "",
+    changes: typeof raw.changes === "string" ? raw.changes : "",
+    nextStep: typeof raw.nextStep === "string" ? raw.nextStep : "",
+    waitingForUser: typeof raw.waitingForUser === "boolean" ? raw.waitingForUser : false,
+    onTopic: typeof raw.onTopic === "boolean" ? raw.onTopic : true,
+    toolCount: typeof raw.toolCount === "number" ? raw.toolCount : 0,
+    editedFiles: Array.isArray(raw.editedFiles)
+      ? raw.editedFiles.filter((x: unknown): x is string => typeof x === "string")
+      : [],
+    verifyStatus:
+      raw.verifyStatus === "passed" || raw.verifyStatus === "failed" ? raw.verifyStatus : "none",
+    subagents: Array.isArray(raw.subagents)
+      ? raw.subagents.filter((x: unknown): x is string => typeof x === "string")
+      : [],
+    summarizing: typeof raw.summarizing === "boolean" ? raw.summarizing : false,
+  }
+}
+
+function normalizeAnchor(raw: any): FocusAnchorPayload | null {
+  if (!raw || typeof raw !== "object" || typeof raw.topic !== "string" || !raw.topic.trim()) {
+    return null
+  }
+  const source: FocusAnchorPayload["source"] =
+    raw.source === "manual" || raw.source === "plan" ? raw.source : "auto"
+  return {
+    topic: cleanSingleLine(raw.topic, 80),
+    constraints: normalizeStringArray(raw.constraints, 4, 80),
+    outOfScope: normalizeStringArray(raw.outOfScope, 3, 80),
+    locked: Boolean(raw.locked),
+    source,
+    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
+  }
+}
+
 function extractJsonObject(raw: string): Record<string, any> | null {
   const text = raw.trim()
   if (!text) return null
@@ -182,6 +232,26 @@ function extractJsonObject(raw: string): Record<string, any> | null {
   } catch {
     return null
   }
+}
+
+function isTempScratchPath(rawPath: string): boolean {
+  if (!rawPath) return false
+  const norm = rawPath.replace(/\\/g, "/")
+  return (
+    norm.startsWith("/tmp/") ||
+    norm.startsWith("/private/tmp/") ||
+    norm.startsWith("/var/folders/") ||
+    norm.startsWith("/private/var/folders/")
+  )
+}
+
+function isPlanFilePath(rawPath: string, workdir: string): boolean {
+  if (!rawPath || !rawPath.endsWith(".md")) return false
+  const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(workdir, rawPath)
+  return (
+    resolved.startsWith(PLAN_DIR + path.sep) ||
+    resolved.includes(`${path.sep}.opencode${path.sep}plans${path.sep}`)
+  )
 }
 
 function toRelPath(rawPath: string, workdir: string): string {
@@ -307,6 +377,12 @@ function heuristicHeadline(text: string): string {
   return cleanSingleLine(lines[0], 72)
 }
 
+function heuristicWaitingForUser(text: string): boolean {
+  if (!text) return false
+  const tail = text.slice(-260)
+  return /[？?]\s*$/.test(tail) || /(?:请确认|请选择|要我.*吗|是否需要|选\s*[12AB]|回复\s*GO)/i.test(tail)
+}
+
 function detectChinesePreference(text: string): boolean {
   return /[\u4e00-\u9fff]/.test(text)
 }
@@ -328,6 +404,7 @@ function createTurnTracker(userPrompt: string): TurnTracker {
     stepsSinceDriftCheck: 0,
     driftChecksDone: 0,
     lastDriftCheckAt: 0,
+    lastLiveEmitAt: 0,
     editedFiles: new Set(),
     verifyCommands: [],
     subagentCounts: new Map(),
@@ -338,44 +415,91 @@ function createTurnTracker(userPrompt: string): TurnTracker {
   }
 }
 
+function parsePlanMarkdown(planPath: string): {
+  title: string
+  goals: string[]
+  outOfScope: string[]
+} | null {
+  try {
+    if (!fs.existsSync(planPath)) return null
+    const content = fs.readFileSync(planPath, "utf8").slice(0, 12_000)
+    const lines = content.split(/\r?\n/)
+    let title = ""
+    const goals: string[] = []
+    const outOfScope: string[] = []
+    let section: "none" | "goal" | "out" = "none"
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!title && line.startsWith("# ")) {
+        title = cleanSingleLine(line.slice(2), 72)
+        continue
+      }
+      if (/^#{2,3}\s+/.test(line)) {
+        const heading = line.replace(/^#{2,3}\s+/, "").toLowerCase()
+        if (/(?:non-?goal|out\s*of\s*scope|不做|不涉及|边界外|排除)/.test(heading)) {
+          section = "out"
+        } else if (/(?:goal|objective|scope|target|目标|约束|要求|范围)/.test(heading)) {
+          section = "goal"
+        } else {
+          section = "none"
+        }
+        continue
+      }
+      const bullet = line.match(/^[-*•]\s+(.+)/)
+      if (bullet) {
+        const item = cleanSingleLine(bullet[1], 76)
+        if (!item) continue
+        if (section === "goal" && goals.length < 4) goals.push(item)
+        else if (section === "out" && outOfScope.length < 3) outOfScope.push(item)
+      }
+    }
+
+    if (!title && goals.length === 0) return null
+    return { title: title || goals[0] || "", goals, outOfScope }
+  } catch {
+    return null
+  }
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
     let config = loadConfig()
+    const localDir = path.resolve(ctx.location.directory)
 
     const sessionMetaCache = new Map<string, SessionMeta>()
-    const storedCache = new Map<string, StoredSessionData>()
     const activeTurns = new Map<string, TurnTracker>()
     const runningRoots = new Set<string>()
     const syncedAnchorHashBySession = new Map<string, string>()
     const recapInFlight = new Set<string>()
+    const anchorInFlight = new Set<string>()
 
     const storageKey = (rootSessionID: string) => `focus-recap:session:${rootSessionID}`
 
     const getStored = async (rootSessionID: string): Promise<StoredSessionData> => {
-      const hit = storedCache.get(rootSessionID)
-      if (hit) return hit
       try {
         const raw = (await ctx.storage.get(storageKey(rootSessionID))) as
           | Partial<StoredSessionData>
           | undefined
-        const data: StoredSessionData = {
-          anchor: raw?.anchor ?? null,
-          history: Array.isArray(raw?.history) ? raw.history.slice(0, MAX_HISTORY_ITEMS) : [],
+        const history = Array.isArray(raw?.history)
+          ? raw.history
+              .map(normalizeRecapEntry)
+              .filter((x): x is RecapEntryPayload => x !== null)
+              .slice(0, MAX_HISTORY_ITEMS)
+          : []
+        return {
+          anchor: normalizeAnchor(raw?.anchor),
+          history,
           lastRecappedMessageID:
             typeof raw?.lastRecappedMessageID === "string" ? raw.lastRecappedMessageID : undefined,
         }
-        storedCache.set(rootSessionID, data)
-        return data
       } catch {
-        const fresh: StoredSessionData = { anchor: null, history: [] }
-        storedCache.set(rootSessionID, fresh)
-        return fresh
+        return { anchor: null, history: [] }
       }
     }
 
     const saveStored = async (rootSessionID: string, data: StoredSessionData): Promise<void> => {
-      storedCache.set(rootSessionID, data)
       try {
         await ctx.storage.set(storageKey(rootSessionID), data as any)
       } catch {
@@ -389,6 +513,8 @@ export default Plugin.define({
         return cached
       }
       let parentID: string | null = null
+      let directory: string | null = cached?.directory ?? null
+      let title = cached?.title ?? ""
       let agent = cached?.agent ?? ""
       let model = cached?.model
       let rootSessionID = sessionID
@@ -396,6 +522,8 @@ export default Plugin.define({
         const resp = await ctx.session.get({ sessionID })
         const info = ((resp as any)?.data ?? resp) as any
         parentID = typeof info?.parentID === "string" && info.parentID ? info.parentID : null
+        if (typeof info?.directory === "string" && info.directory) directory = info.directory
+        if (typeof info?.title === "string" && info.title) title = info.title
         if (typeof info?.agent === "string" && info.agent) agent = info.agent
         if (info?.model?.providerID && info?.model?.id) {
           model = { providerID: String(info.model.providerID), id: String(info.model.id) }
@@ -407,11 +535,19 @@ export default Plugin.define({
           const pCached = sessionMetaCache.get(cursor)
           if (pCached && Date.now() - pCached.fetchedAt < 60_000) {
             rootSessionID = pCached.rootSessionID
+            if (!directory && pCached.directory) directory = pCached.directory
+            if (!title && pCached.title) title = pCached.title
             break
           }
           try {
             const pResp = await ctx.session.get({ sessionID: cursor })
             const pInfo = ((pResp as any)?.data ?? pResp) as any
+            if (!directory && typeof pInfo?.directory === "string" && pInfo.directory) {
+              directory = pInfo.directory
+            }
+            if (!title && typeof pInfo?.title === "string" && pInfo.title) {
+              title = pInfo.title
+            }
             const nextParent =
               typeof pInfo?.parentID === "string" && pInfo.parentID ? pInfo.parentID : null
             if (!nextParent) {
@@ -430,12 +566,23 @@ export default Plugin.define({
       const meta: SessionMeta = {
         parentID,
         rootSessionID,
+        directory,
+        title,
         agent,
         model,
         fetchedAt: Date.now(),
       }
       sessionMetaCache.set(sessionID, meta)
       return meta
+    }
+
+    const isOwnedByThisLocation = (meta: SessionMeta): boolean => {
+      if (!meta.directory) return true
+      try {
+        return path.resolve(meta.directory) === localDir
+      } catch {
+        return meta.directory === ctx.location.directory
+      }
     }
 
     const resolveHelperModel = async (
@@ -526,6 +673,8 @@ export default Plugin.define({
         rootSessionID,
         running: runningRoots.has(rootSessionID),
         agent: meta?.agent ?? "",
+        liveSteps: turn?.toolCount ?? 0,
+        liveEditedCount: turn?.editedFiles.size ?? 0,
         anchor: stored.anchor,
         latestRecap: stored.history[0] ?? null,
         historyCount: stored.history.length,
@@ -544,84 +693,163 @@ export default Plugin.define({
       return state
     }
 
+    const buildConversationSnippet = async (rootSessionID: string): Promise<string> => {
+      try {
+        const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
+        const msgs = Array.isArray(ctxResp)
+          ? ctxResp
+          : Array.isArray((ctxResp as any)?.data)
+            ? (ctxResp as any).data
+            : []
+        const lines: string[] = []
+        let userCount = 0
+        let assistantCount = 0
+        for (let i = msgs.length - 1; i >= 0 && lines.length < 6; i--) {
+          const m = msgs[i]
+          const role = m?.type ?? m?.role
+          const txt = extractMessageText(m)
+          if (!txt) continue
+          if (role === "user" && userCount < 4) {
+            userCount += 1
+            lines.unshift(`User: ${cleanSingleLine(txt, 220)}`)
+          } else if (role === "assistant" && assistantCount < 2) {
+            assistantCount += 1
+            lines.unshift(`Assistant: ${cleanSingleLine(txt, 220)}`)
+          }
+        }
+        return lines.join("\n")
+      } catch {
+        return ""
+      }
+    }
+
     const updateFocusAnchorFromPrompt = async (
       rootSessionID: string,
       userText: string,
+      forceRefresh = false,
     ): Promise<void> => {
       if (!config.enabled || !config.focusEnabled) return
+      if (anchorInFlight.has(rootSessionID)) return
+
       const trimmed = userText.trim()
-      if (trimmed.length < 6 || TRIVIAL_PROMPT_RE.test(trimmed)) return
-      if (trimmed.startsWith("/")) return
+      if (!forceRefresh) {
+        if (trimmed.length < 4 || TRIVIAL_PROMPT_RE.test(trimmed)) return
+        if (trimmed.startsWith("/")) return
+      }
 
       const stored = await getStored(rootSessionID)
-      if (stored.anchor?.locked) {
+      if (!forceRefresh && stored.anchor?.locked) {
         await syncAnchorToSession(rootSessionID, stored.anchor, false)
         return
       }
 
-      const preferZh = detectChinesePreference(trimmed)
-      const prevBlock = stored.anchor
-        ? JSON.stringify({
-            topic: stored.anchor.topic,
-            constraints: stored.anchor.constraints,
-            outOfScope: stored.anchor.outOfScope,
-          })
-        : "null"
+      anchorInFlight.add(rootSessionID)
+      try {
+        const meta = await resolveSessionMeta(rootSessionID)
+        const latestRecap = stored.history[0]
+        const needTranscript = forceRefresh || !stored.anchor || trimmed.length < 24
+        const recentTranscript = needTranscript
+          ? await buildConversationSnippet(rootSessionID)
+          : ""
 
-      const prompt = [
-        "You maintain a concise Focus Anchor for a coding assistant session so it never drifts off-topic.",
-        `Previous Focus Anchor: ${prevBlock}`,
-        `Latest User Message: ${trimmed.slice(0, 1400)}`,
-        "",
-        "Rules:",
-        "1. If the user is continuing, clarifying, or adding constraints to the previous topic, KEEP the core topic and only refine/append constraints or outOfScope.",
-        "2. Only replace `topic` if the user explicitly pivots to a brand-new unrelated task.",
-        `3. Write values in ${preferZh ? "concise Chinese" : "concise English"}.`,
-        "4. Return STRICT JSON only (no markdown prose):",
-        '{"topic":"<=60 chars core goal","constraints":["0-4 short concrete rules"],"outOfScope":["0-3 explicit do-not-do items"],"changed":true}',
-      ].join("\n")
+        const preferZh = detectChinesePreference(
+          `${trimmed} ${meta.title} ${latestRecap?.summary ?? ""} ${recentTranscript}`,
+        )
 
-      const raw = await generateHelperText(rootSessionID, prompt)
-      const parsed = raw ? extractJsonObject(raw) : null
+        const prevBlock = stored.anchor
+          ? JSON.stringify({
+              topic: stored.anchor.topic,
+              constraints: stored.anchor.constraints,
+              outOfScope: stored.anchor.outOfScope,
+            })
+          : "null"
 
-      let nextAnchor: FocusAnchorPayload | null = null
-      if (parsed && typeof parsed.topic === "string" && parsed.topic.trim()) {
-        const topic = cleanSingleLine(parsed.topic, 72)
-        const constraints = normalizeStringArray(parsed.constraints, 4, 80)
-        const outOfScope = normalizeStringArray(parsed.outOfScope, 3, 80)
-        nextAnchor = {
-          topic,
-          constraints,
-          outOfScope,
-          locked: false,
-          source: "auto",
-          updatedAt: Date.now(),
+        const promptParts = [
+          "You maintain a concrete, high-signal Focus Anchor for a coding assistant session so execution never drifts off-topic.",
+          `Session Title: ${meta.title || "(untitled)"}`,
+          `Previous Focus Anchor: ${prevBlock}`,
+          latestRecap
+            ? `Latest Completed Turn Recap: ${latestRecap.summary}${latestRecap.changes ? ` | ${latestRecap.changes}` : ""}`
+            : "",
+          recentTranscript ? `Recent Conversation Context:\n${recentTranscript}` : "",
+          trimmed ? `Latest User Message: ${trimmed.slice(0, 1200)}` : "",
+          "",
+          "CRITICAL Rules:",
+          "1. Ground `topic` in the CONCRETE subject (specific plugin, repo, service, bug, PR, or feature) from the context above.",
+          '2. NEVER output vague meta-topics like "评估现有方案做得更好", "继续修复代码问题", "处理这个问题", or "review and improve". Always name the actual subject!',
+          "3. If the latest message is a follow-up (e.g. '做得更好', '继续', '按方案A做'), KEEP the concrete subject from Previous Focus Anchor / Latest Recap / Recent Conversation and refine constraints.",
+          "4. Only replace the subject if the user explicitly pivots to a brand-new unrelated task.",
+          `5. Write values in ${preferZh ? "concise Chinese" : "concise English"}.`,
+          "6. Return STRICT JSON only (no markdown prose):",
+          '{"topic":"<=56 chars concrete goal naming the actual target","constraints":["0-4 short concrete rules"],"outOfScope":["0-3 explicit do-not-do items"]}',
+        ].filter(Boolean)
+
+        const raw = await generateHelperText(rootSessionID, promptParts.join("\n"))
+        const parsed = raw ? extractJsonObject(raw) : null
+
+        let nextAnchor: FocusAnchorPayload | null = null
+        if (parsed && typeof parsed.topic === "string" && parsed.topic.trim()) {
+          nextAnchor = {
+            topic: cleanSingleLine(parsed.topic, 72),
+            constraints: normalizeStringArray(parsed.constraints, 4, 80),
+            outOfScope: normalizeStringArray(parsed.outOfScope, 3, 80),
+            locked: false,
+            source: "auto",
+            updatedAt: Date.now(),
+          }
+        } else if (!stored.anchor && trimmed) {
+          nextAnchor = {
+            topic: cleanSingleLine(meta.title || trimmed, 72),
+            constraints: [],
+            outOfScope: [],
+            locked: false,
+            source: "auto",
+            updatedAt: Date.now(),
+          }
         }
-      } else if (!stored.anchor) {
-        // Clean heuristic fallback only if there was no anchor yet
-        nextAnchor = {
-          topic: cleanSingleLine(trimmed, 72),
-          constraints: [],
-          outOfScope: [],
-          locked: false,
-          source: "auto",
-          updatedAt: Date.now(),
+
+        if (!nextAnchor) return
+
+        const freshStored = await getStored(rootSessionID)
+        if (!forceRefresh && freshStored.anchor?.locked) return
+
+        const changed = anchorFingerprint(freshStored.anchor) !== anchorFingerprint(nextAnchor)
+        if (!changed) {
+          await syncAnchorToSession(rootSessionID, freshStored.anchor, false)
+          return
         }
+
+        freshStored.anchor = nextAnchor
+        await saveStored(rootSessionID, freshStored)
+        await syncAnchorToSession(rootSessionID, nextAnchor, false)
+        await emitState(rootSessionID)
+      } finally {
+        anchorInFlight.delete(rootSessionID)
       }
+    }
 
-      if (!nextAnchor) return
+    const syncPlanToFocusAnchor = async (rootSessionID: string, planPath: string): Promise<void> => {
+      if (!config.enabled || !config.focusEnabled) return
+      const stored = await getStored(rootSessionID)
+      // Respect user's manually locked topic
+      if (stored.anchor?.locked && stored.anchor.source === "manual") return
 
-      const freshStored = await getStored(rootSessionID)
-      if (freshStored.anchor?.locked) return
+      const parsed = parsePlanMarkdown(planPath)
+      if (!parsed || !parsed.title) return
 
-      const changed = anchorFingerprint(freshStored.anchor) !== anchorFingerprint(nextAnchor)
-      if (!changed) {
-        await syncAnchorToSession(rootSessionID, freshStored.anchor, false)
-        return
+      const nextAnchor: FocusAnchorPayload = {
+        topic: parsed.title,
+        constraints: parsed.goals.length > 0 ? parsed.goals : stored.anchor?.constraints ?? [],
+        outOfScope:
+          parsed.outOfScope.length > 0 ? parsed.outOfScope : stored.anchor?.outOfScope ?? [],
+        locked: false,
+        source: "plan",
+        updatedAt: Date.now(),
       }
+      if (anchorFingerprint(stored.anchor) === anchorFingerprint(nextAnchor)) return
 
-      freshStored.anchor = nextAnchor
-      await saveStored(rootSessionID, freshStored)
+      stored.anchor = nextAnchor
+      await saveStored(rootSessionID, stored)
       await syncAnchorToSession(rootSessionID, nextAnchor, false)
       await emitState(rootSessionID)
     }
@@ -690,10 +918,10 @@ export default Plugin.define({
           (st === "off-track" || (st === "warning" && anchor.locked))
         ) {
           const nudge =
-            correction ||
-            `Stop unrelated work and refocus strictly on: ${anchor.topic}`
-          turn.pendingCorrection = `[focus-recap DRIFT GUARD · ${st.toUpperCase()}] ${reason ? `${reason}. ` : ""}${nudge} (Focus Topic: ${anchor.topic})`
-          // Keep target session ID noted so either root or child catches the next tool output
+            correction || `Stop unrelated work and refocus strictly on: ${anchor.topic}`
+          turn.pendingCorrection = `[focus-recap DRIFT GUARD · ${st.toUpperCase()}] ${
+            reason ? `${reason}. ` : ""
+          }${nudge} (Focus Topic: ${anchor.topic})`
           if (actingSessionID !== rootSessionID) {
             await syncAnchorToSession(actingSessionID, anchor, true)
           }
@@ -721,13 +949,15 @@ export default Plugin.define({
         let msgs: any[] = []
         try {
           const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
-          msgs = Array.isArray(ctxResp) ? ctxResp : Array.isArray((ctxResp as any)?.data) ? (ctxResp as any).data : []
+          msgs = Array.isArray(ctxResp)
+            ? ctxResp
+            : Array.isArray((ctxResp as any)?.data)
+              ? (ctxResp as any).data
+              : []
         } catch {
           msgs = []
         }
 
-        // Find the latest turn (the most recent user message and all following assistant steps)
-        // Also support `/recap now` while a turn is mid-tool-call by falling back to the latest assistant message with text.
         let lastUserIdx = -1
         for (let i = msgs.length - 1; i >= 0; i--) {
           const role = msgs[i]?.type ?? msgs[i]?.role
@@ -745,7 +975,6 @@ export default Plugin.define({
           }
         }
 
-        // Pick the latest assistant message that contains actual text; if none in current turn, scan backwards
         let lastAssistantWithText: any = null
         let matchedEarlierTurn = false
         let earlierTurnAssistants: any[] = []
@@ -761,7 +990,6 @@ export default Plugin.define({
             if ((m?.type ?? m?.role) === "assistant" && extractMessageText(m)) {
               lastAssistantWithText = m
               matchedEarlierTurn = true
-              // Find the user message right before it and collect only that turn's assistants
               let uIdx = -1
               for (let j = i - 1; j >= 0; j--) {
                 if ((msgs[j]?.type ?? msgs[j]?.role) === "user") {
@@ -797,6 +1025,9 @@ export default Plugin.define({
         const inferredEdited = new Set<string>(
           effectiveTurn ? Array.from(effectiveTurn.editedFiles) : [],
         )
+        const inferredSubagents = new Map<string, number>(
+          effectiveTurn ? Array.from(effectiveTurn.subagentCounts.entries()) : [],
+        )
         let inferredTools = effectiveTurn?.toolCount ?? 0
         if (!effectiveTurn && effectiveAssistants.length > 0) {
           const workdir = ctx.location.directory
@@ -808,7 +1039,12 @@ export default Plugin.define({
                 const tn = String(p?.name ?? "").toLowerCase()
                 if (tn === "edit" || tn === "write" || tn === "patch" || tn === "apply_patch") {
                   const rawP = p?.state?.input?.path ?? p?.state?.input?.filePath
-                  if (typeof rawP === "string" && rawP) inferredEdited.add(toRelPath(rawP, workdir))
+                  if (typeof rawP === "string" && rawP && !isTempScratchPath(rawP)) {
+                    inferredEdited.add(toRelPath(rawP, workdir))
+                  }
+                } else if (tn === "subagent") {
+                  const ag = String(p?.state?.input?.agent ?? "subagent")
+                  inferredSubagents.set(ag, (inferredSubagents.get(ag) ?? 0) + 1)
                 }
               }
             }
@@ -821,11 +1057,11 @@ export default Plugin.define({
 
         const completedAt = effectiveTurn
           ? Date.now()
-          : (typeof lastAssistant?.time?.completed === "number"
-              ? lastAssistant.time.completed
-              : typeof lastAssistant?.time?.streamed === "number"
-                ? lastAssistant.time.streamed
-                : Date.now())
+          : typeof lastAssistant?.time?.completed === "number"
+            ? lastAssistant.time.completed
+            : typeof lastAssistant?.time?.streamed === "number"
+              ? lastAssistant.time.streamed
+              : Date.now()
         const inferredStart =
           effectiveTurn?.startedAt ??
           (typeof lastUser?.time?.created === "number" ? lastUser.time.created : completedAt)
@@ -837,11 +1073,9 @@ export default Plugin.define({
             : effectiveTurn.verifyCommands.every((v) => v.passed)
               ? "passed"
               : "failed"
-        const subagents = effectiveTurn
-          ? Array.from(effectiveTurn.subagentCounts.entries()).map(([k, n]) =>
-              n > 1 ? `${k}×${n}` : k,
-            )
-          : []
+        const subagents = Array.from(inferredSubagents.entries()).map(([k, n]) =>
+          n > 1 ? `${k}×${n}` : k,
+        )
 
         // Stage 1: Emit immediate hard-telemetry recap (0ms perceived delay)
         const preliminaryChangesParts: string[] = []
@@ -864,7 +1098,8 @@ export default Plugin.define({
           summary: heuristicHeadline(assistantText),
           changes: preliminaryChangesParts.join(" · "),
           nextStep: "",
-          onTopic: turn?.drift.status !== "off-track",
+          waitingForUser: heuristicWaitingForUser(assistantText),
+          onTopic: effectiveTurn?.drift.status !== "off-track",
           toolCount: inferredTools,
           editedFiles: editedFiles.slice(0, 12),
           verifyStatus,
@@ -893,11 +1128,17 @@ export default Plugin.define({
           `Execution Outcome: ${outcome}`,
           `User Request: ${userText.slice(0, 600)}`,
           `Telemetry: ${entry.toolCount} tools, edited=[${editedFiles.slice(0, 8).join(", ")}], verify=${verifyStatus}, subagents=[${subagents.join(", ")}]`,
-          `Assistant Final Reply:\n${assistantText.slice(0, 2200)}`,
+          `Assistant Final Reply:\n${assistantText.slice(0, 2400)}`,
           "",
           `Write in ${preferZh ? "concise Chinese" : "concise English"}.`,
+          "Field rules:",
+          "- summary: <=60 chars, concrete outcome/conclusion.",
+          "- changes: <=75 chars, key files modified & verification result, or key findings if read-only.",
+          "- nextStep: <=60 chars, concrete pending action/decision/risk if any, else empty string.",
+          "- waitingForUser: true ONLY if the assistant explicitly asked the user a question, requested confirmation/choice, or is blocked waiting for user input.",
+          '- verify: "passed" if tests/build/healthcheck/verification succeeded in the reply, "failed" if failed, else "none".',
           "Return STRICT JSON only:",
-          '{"summary":"<=65 chars: what was accomplished or concluded","changes":"<=75 chars: key files changed & verification result, or key findings if read-only","nextStep":"<=65 chars: pending action/risk/question if any, else empty string","onTopic":true}',
+          '{"summary":"","changes":"","nextStep":"","waitingForUser":false,"verify":"none","onTopic":true}',
         ].join("\n")
 
         const raw = await generateHelperText(rootSessionID, recapPrompt)
@@ -907,16 +1148,25 @@ export default Plugin.define({
         if (target) {
           if (parsed) {
             if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-              target.summary = cleanSingleLine(parsed.summary, 76)
+              target.summary = cleanSingleLine(parsed.summary, 72)
             }
             if (typeof parsed.changes === "string" && parsed.changes.trim()) {
-              target.changes = cleanSingleLine(parsed.changes, 86)
+              target.changes = cleanSingleLine(parsed.changes, 84)
             }
             if (typeof parsed.nextStep === "string") {
-              target.nextStep = cleanSingleLine(parsed.nextStep, 76)
+              target.nextStep = cleanSingleLine(parsed.nextStep, 72)
+            }
+            if (typeof parsed.waitingForUser === "boolean") {
+              target.waitingForUser = parsed.waitingForUser
             }
             if (typeof parsed.onTopic === "boolean") {
               target.onTopic = parsed.onTopic
+            }
+            if (
+              target.verifyStatus === "none" &&
+              (parsed.verify === "passed" || parsed.verify === "failed")
+            ) {
+              target.verifyStatus = parsed.verify
             }
           }
           target.summarizing = false
@@ -964,6 +1214,51 @@ export default Plugin.define({
         await saveStored(rootID, stored)
         await syncAnchorToSession(rootID, nextAnchor, false)
         const state = await emitState(rootID)
+        return { state }
+      },
+      addFocusRule: async ({ sessionID, kind, rule }) => {
+        const meta = await resolveSessionMeta(sessionID)
+        const rootID = meta.rootSessionID
+        const stored = await getStored(rootID)
+        const cleanedRule = cleanSingleLine(rule, 80)
+        if (!cleanedRule) {
+          return { state: await buildSessionState(rootID) }
+        }
+        const base: FocusAnchorPayload = stored.anchor ?? {
+          topic: cleanSingleLine(meta.title || cleanedRule, 72),
+          constraints: [],
+          outOfScope: [],
+          locked: true,
+          source: "manual",
+          updatedAt: Date.now(),
+        }
+        const nextConstraints =
+          kind === "constraint"
+            ? normalizeStringArray([...base.constraints, cleanedRule], 4, 80)
+            : base.constraints
+        const nextOut =
+          kind === "outOfScope"
+            ? normalizeStringArray([...base.outOfScope, cleanedRule], 3, 80)
+            : base.outOfScope
+        const nextAnchor: FocusAnchorPayload = {
+          ...base,
+          constraints: nextConstraints,
+          outOfScope: nextOut,
+          locked: true,
+          source: "manual",
+          updatedAt: Date.now(),
+        }
+        stored.anchor = nextAnchor
+        await saveStored(rootID, stored)
+        await syncAnchorToSession(rootID, nextAnchor, false)
+        const state = await emitState(rootID)
+        return { state }
+      },
+      refreshFocus: async ({ sessionID }) => {
+        const meta = await resolveSessionMeta(sessionID)
+        const rootID = meta.rootSessionID
+        await updateFocusAnchorFromPrompt(rootID, "", true)
+        const state = await buildSessionState(rootID)
         return { state }
       },
       clearFocus: async ({ sessionID, unlockOnly }) => {
@@ -1029,22 +1324,20 @@ export default Plugin.define({
         const sessionID: string | undefined = event?.sessionID
         if (!sessionID) return
         const meta = await resolveSessionMeta(sessionID)
-        // Only root sessions own Focus Anchor & Recap turns (never subagents)
-        if (meta.parentID) return
+        if (meta.parentID || !isOwnedByThisLocation(meta)) return
 
         const text = typeof event?.prompt?.text === "string" ? event.prompt.text : ""
         activeTurns.set(sessionID, createTurnTracker(text))
         runningRoots.add(sessionID)
 
-        // Ensure existing anchor is synced before execution starts
         const stored = await getStored(sessionID)
         if (stored.anchor) {
           void syncAnchorToSession(sessionID, stored.anchor, false)
         }
         void emitState(sessionID)
 
-        // Fire-and-forget background Focus Anchor extraction (zero added latency!)
-        void updateFocusAnchorFromPrompt(sessionID, text)
+        // Fire-and-forget background context-aware Focus Anchor extraction (zero added latency!)
+        void updateFocusAnchorFromPrompt(sessionID, text, false)
       } catch {
         // Never block prompt admission.
       }
@@ -1057,6 +1350,8 @@ export default Plugin.define({
         const sessionID: string | undefined = event?.sessionID
         if (!sessionID) return
         const meta = await resolveSessionMeta(sessionID)
+        if (!isOwnedByThisLocation(meta)) return
+
         const stored = await getStored(meta.rootSessionID)
         if (!stored.anchor) return
 
@@ -1082,6 +1377,8 @@ export default Plugin.define({
         if (!sessionID) return
 
         const meta = await resolveSessionMeta(sessionID)
+        if (!isOwnedByThisLocation(meta)) return
+
         const rootID = meta.rootSessionID
         const stored = await getStored(rootID)
         if (!stored.anchor) return
@@ -1090,7 +1387,6 @@ export default Plugin.define({
         if (!input || typeof input !== "object") return
 
         if (typeof input.sessionID === "string" && input.sessionID) {
-          // Resuming an existing child session (e.g., Coder Round 2/3): sync via instruction entry
           void syncAnchorToSession(input.sessionID, stored.anchor, true)
           return
         }
@@ -1106,15 +1402,17 @@ export default Plugin.define({
       }
     })
 
-    // 5. After tool execution: track telemetry (root + subagents), sync child anchor, run Drift Guard
+    // 5. After tool execution: track telemetry (root + subagents), sync plan/child anchor, run Drift Guard
     await ctx.tool.hook("execute.after", async (event: any) => {
       try {
         if (!config.enabled) return
         const sessionID: string | undefined = event?.sessionID ?? event?.context?.sessionID
         if (!sessionID) return
 
-        const toolName = String(event?.tool ?? "")
         const meta = await resolveSessionMeta(sessionID)
+        if (!isOwnedByThisLocation(meta)) return
+
+        const toolName = String(event?.tool ?? "")
         const rootID = meta.rootSessionID
         const workdir = ctx.location.directory
 
@@ -1123,8 +1421,8 @@ export default Plugin.define({
           turn = createTurnTracker("")
           activeTurns.set(rootID, turn)
         }
+        runningRoots.add(rootID)
 
-        // Track subagent spawn & sync Focus Anchor to child session instruction entry
         if (toolName === "subagent") {
           const subAgent = String(event?.input?.agent ?? "subagent")
           turn.subagentCounts.set(subAgent, (turn.subagentCounts.get(subAgent) ?? 0) + 1)
@@ -1133,6 +1431,8 @@ export default Plugin.define({
             sessionMetaCache.set(childID, {
               parentID: sessionID,
               rootSessionID: rootID,
+              directory: meta.directory,
+              title: meta.title,
               agent: subAgent,
               fetchedAt: Date.now(),
             })
@@ -1155,17 +1455,33 @@ export default Plugin.define({
           turn.recentActions.shift()
         }
 
+        let editedNow = false
         const lowerTool = toolName.toLowerCase()
-        if (lowerTool === "edit" || lowerTool === "write" || lowerTool === "patch" || lowerTool === "apply_patch") {
+        if (
+          lowerTool === "edit" ||
+          lowerTool === "write" ||
+          lowerTool === "patch" ||
+          lowerTool === "apply_patch"
+        ) {
           const rawPath = event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
           if (typeof rawPath === "string" && rawPath) {
-            turn.editedFiles.add(toRelPath(rawPath, workdir))
+            // Auto-sync A/B mode Plan file goal & out-of-scope directly into Focus Anchor!
+            if (isPlanFilePath(rawPath, workdir)) {
+              const resolvedPlan = path.isAbsolute(rawPath)
+                ? rawPath
+                : path.resolve(workdir, rawPath)
+              void syncPlanToFocusAnchor(rootID, resolvedPlan)
+            } else if (!isTempScratchPath(rawPath)) {
+              turn.editedFiles.add(toRelPath(rawPath, workdir))
+              editedNow = true
+            }
           }
         } else if (lowerTool === "shell" || lowerTool === "bash") {
           const cmd = String(event?.input?.command ?? "")
           if (VERIFY_CMD_RE.test(cmd)) {
             const exitCode = extractShellExitCode(event?.result)
-            const passed = event?.status === "completed" && (exitCode === undefined || exitCode === 0)
+            const passed =
+              event?.status === "completed" && (exitCode === undefined || exitCode === 0)
             turn.verifyCommands.push({ cmd: cleanSingleLine(cmd, 80), passed })
           }
         }
@@ -1174,6 +1490,13 @@ export default Plugin.define({
         if (turn.pendingCorrection && event?.result) {
           appendResultNote(event.result, turn.pendingCorrection)
           turn.pendingCorrection = null
+        }
+
+        // Throttled live progress update to TUI (every 3 steps or on file edit, max once/2s)
+        const now = Date.now()
+        if ((editedNow || turn.toolCount % 3 === 0) && now - turn.lastLiveEmitAt >= 2000) {
+          turn.lastLiveEmitAt = now
+          void emitState(rootID)
         }
 
         // Periodically trigger async Drift Guard when executing multi-step work
@@ -1190,7 +1513,7 @@ export default Plugin.define({
       }
     })
 
-    // 6. Subscribe to server events: detect root execution completion -> generate Bottom Recap
+    // 6. Subscribe to server events: strictly filtered by `isOwnedByThisLocation`
     const eventController = new AbortController()
     void (async () => {
       try {
@@ -1207,13 +1530,12 @@ export default Plugin.define({
               const sid = data.sessionID as string | undefined
               if (!sid) continue
               const meta = await resolveSessionMeta(sid, true)
-              if (!meta.parentID) {
-                const stored = await getStored(sid)
-                if (stored.anchor) {
-                  void syncAnchorToSession(sid, stored.anchor, false)
-                }
-                void emitState(sid)
+              if (meta.parentID || !isOwnedByThisLocation(meta)) continue
+              const stored = await getStored(sid)
+              if (stored.anchor) {
+                void syncAnchorToSession(sid, stored.anchor, false)
               }
+              void emitState(sid)
               continue
             }
 
@@ -1222,6 +1544,7 @@ export default Plugin.define({
               const parentID = data.parentID as string | undefined
               if (sid && parentID && config.focusEnabled && config.propagateToSubagents) {
                 const parentMeta = await resolveSessionMeta(parentID)
+                if (!isOwnedByThisLocation(parentMeta)) continue
                 const stored = await getStored(parentMeta.rootSessionID)
                 if (stored.anchor) {
                   void syncAnchorToSession(sid, stored.anchor, true)
@@ -1240,7 +1563,7 @@ export default Plugin.define({
               evType === "session.idle"
             ) {
               const meta = await resolveSessionMeta(sid)
-              if (meta.parentID) continue // Only root sessions own the bottom Recap
+              if (meta.parentID || !isOwnedByThisLocation(meta)) continue
 
               if (evType === "session.idle" && !runningRoots.has(sid)) {
                 continue

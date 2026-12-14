@@ -5,7 +5,7 @@ export interface FocusAnchorPayload {
   constraints: string[]
   outOfScope: string[]
   locked: boolean
-  source: "auto" | "manual"
+  source: "auto" | "manual" | "plan"
   updatedAt: number
 }
 
@@ -17,6 +17,7 @@ export interface RecapEntryPayload {
   summary: string
   changes: string
   nextStep: string
+  waitingForUser: boolean
   onTopic: boolean
   toolCount: number
   editedFiles: string[]
@@ -36,6 +37,8 @@ export interface FocusRecapSessionState {
   rootSessionID: string
   running: boolean
   agent: string
+  liveSteps: number
+  liveEditedCount: number
   anchor: FocusAnchorPayload | null
   latestRecap: RecapEntryPayload | null
   historyCount: number
@@ -62,7 +65,7 @@ const FocusAnchorSchema = {
     constraints: { type: "array", items: { type: "string" } },
     outOfScope: { type: "array", items: { type: "string" } },
     locked: { type: "boolean" },
-    source: { type: "string", enum: ["auto", "manual"] },
+    source: { type: "string", enum: ["auto", "manual", "plan"] },
     updatedAt: { type: "number" },
   },
   required: ["topic", "constraints", "outOfScope", "locked", "source", "updatedAt"],
@@ -79,6 +82,7 @@ const RecapEntrySchema = {
     summary: { type: "string" },
     changes: { type: "string" },
     nextStep: { type: "string" },
+    waitingForUser: { type: "boolean" },
     onTopic: { type: "boolean" },
     toolCount: { type: "number" },
     editedFiles: { type: "array", items: { type: "string" } },
@@ -94,6 +98,7 @@ const RecapEntrySchema = {
     "summary",
     "changes",
     "nextStep",
+    "waitingForUser",
     "onTopic",
     "toolCount",
     "editedFiles",
@@ -122,6 +127,8 @@ const SessionStateSchema = {
     rootSessionID: { type: "string" },
     running: { type: "boolean" },
     agent: { type: "string" },
+    liveSteps: { type: "number" },
+    liveEditedCount: { type: "number" },
     anchor: { anyOf: [{ type: "null" }, FocusAnchorSchema] },
     latestRecap: { anyOf: [{ type: "null" }, RecapEntrySchema] },
     historyCount: { type: "number" },
@@ -132,6 +139,8 @@ const SessionStateSchema = {
     "rootSessionID",
     "running",
     "agent",
+    "liveSteps",
+    "liveEditedCount",
     "anchor",
     "latestRecap",
     "historyCount",
@@ -202,6 +211,44 @@ export const FocusRecapRpc = Rpc.define({
           lock: { type: "boolean" },
         },
         required: ["sessionID", "topic"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          state: SessionStateSchema,
+        },
+        required: ["state"],
+        additionalProperties: false,
+      },
+    },
+    addFocusRule: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          kind: { type: "string", enum: ["constraint", "outOfScope"] },
+          rule: { type: "string" },
+        },
+        required: ["sessionID", "kind", "rule"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          state: SessionStateSchema,
+        },
+        required: ["state"],
+        additionalProperties: false,
+      },
+    },
+    refreshFocus: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+        },
+        required: ["sessionID"],
         additionalProperties: false,
       },
       output: {

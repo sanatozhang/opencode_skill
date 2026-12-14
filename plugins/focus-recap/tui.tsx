@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import {
   FocusRecapRpc,
+  type FocusAnchorPayload,
   type FocusRecapConfigPayload,
   type FocusRecapSessionState,
   type RecapEntryPayload,
@@ -11,12 +12,12 @@ import {
  * Focus & Recap Plugin for OpenCode V2 (TUI part)
  *
  * - Bottom Recap bar (`session.composer.top`): concise summary of the latest execution turn
- *   plus the active Focus Anchor (auto-collapses to 1 compact line while running so it
- *   coexists cleanly with `ab-mode`).
+ *   plus the active Focus Anchor (auto-collapses to 1 compact line with live step telemetry
+ *   while running so it coexists cleanly with `ab-mode`).
  * - History & Focus side panel (`session.panel`): `/recap history`
  * - Zero-token slash commands:
  *     - `/recap [history|now]`
- *     - `/focus [<topic>|unlock|clear]`
+ *     - `/focus [<topic>|+ <rule>|! <out-of-scope>|refresh|unlock|clear]`
  */
 
 const PANEL_NAME = "focus-recap.panel"
@@ -37,10 +38,36 @@ function formatClock(ts: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function truncate(text: string, max: number): string {
-  if (!text) return ""
-  if (text.length <= max) return text
-  return text.slice(0, Math.max(1, max - 1)) + "…"
+/** Display-column-aware truncation (CJK/fullwidth = 2 cols, ASCII = 1 col). */
+function truncateCols(text: string, maxCols: number): string {
+  if (!text || maxCols <= 0) return ""
+  let cols = 0
+  let out = ""
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0
+    const w =
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0x1f300 && cp <= 0x1faf8)
+        ? 2
+        : 1
+    if (cols + w > maxCols - 1) {
+      return out.trimEnd() + "…"
+    }
+    cols += w
+    out += ch
+  }
+  return out
+}
+
+function anchorSourceTag(anchor: FocusAnchorPayload): string {
+  if (anchor.locked) return "已锁"
+  if (anchor.source === "plan") return "计划"
+  return "自动"
 }
 
 function driftBadge(status: FocusRecapSessionState["drift"]["status"]): {
@@ -50,7 +77,7 @@ function driftBadge(status: FocusRecapSessionState["drift"]["status"]): {
   if (status === "off-track") return { label: "✗ 偏离主题", color: "#EF4444" }
   if (status === "warning") return { label: "⚠ 注意偏离", color: "#F59E0B" }
   if (status === "aligned") return { label: "✓ 贴合主题", color: "#22C55E" }
-  return { label: "● 守卫就绪", color: "#94A3B8" }
+  return { label: "● 守卫中", color: "#94A3B8" }
 }
 
 function recapMetaLine(r: RecapEntryPayload): string {
@@ -187,16 +214,22 @@ export default Plugin.define({
           options.push(
             {
               title: anchor
-                ? `锁定/修改当前主题: ${truncate(anchor.topic, 38)}`
+                ? `锁定/修改当前主题: ${truncateCols(anchor.topic, 46)}`
                 : "设置并锁定当前会话主题 (/focus <主题>)",
               value: "focus:set",
               description: anchor
-                ? `${anchor.locked ? "已锁定" : "自动提取"} · 同时约束普通模式与 A/B 子代理`
+                ? `[${anchorSourceTag(anchor)}] · 同时约束普通模式与 A/B 子代理`
                 : "输入目标主题，防止执行与压缩过程中跑偏",
               category: "当前会话主题锚点",
             },
             {
-              title: "编辑约束条件 / 不做清单 (Constraints / Out of Scope)",
+              title: "从近期对话重新提炼具体主题 (/focus refresh)",
+              value: "focus:refresh",
+              description: "结合会话标题、最近 Recap 与上下文重新生成精准主题锚点",
+              category: "当前会话主题锚点",
+            },
+            {
+              title: "编辑约束条件 / 不做清单 (/focus + 约束 · /focus ! 不做)",
               value: "focus:constraints",
               description: anchor
                 ? `约束 ${anchor.constraints.length} 条 · 不做 ${anchor.outOfScope.length} 条`
@@ -222,7 +255,7 @@ export default Plugin.define({
           }
           options.push(
             {
-              title: "立即重新生成本轮 Recap",
+              title: "立即重新生成本轮 Recap (/recap now)",
               value: "recap:now",
               description: "基于当前会话最近一轮执行刷新底部总结",
               category: "Recap 面板",
@@ -298,7 +331,28 @@ export default Plugin.define({
             await rpc.setFocus({ sessionID: rootID, topic: nextTopic.trim(), lock: true })
             context.ui.toast.show({
               title: "Focus Anchor",
-              message: `已锁定主题：${truncate(nextTopic.trim(), 48)}`,
+              message: `已锁定主题：${truncateCols(nextTopic.trim(), 52)}`,
+              variant: "success",
+              duration: 2500,
+            })
+          }
+          continue
+        }
+
+        if (choice === "focus:refresh" && rootID) {
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: "正在结合近期对话重新提炼主题…",
+            variant: "info",
+            duration: 1800,
+          })
+          const res = (await rpc.refreshFocus({ sessionID: rootID })) as {
+            state: FocusRecapSessionState
+          }
+          if (res?.state?.anchor) {
+            context.ui.toast.show({
+              title: "Focus Anchor",
+              message: `已更新主题：${truncateCols(res.state.anchor.topic, 52)}`,
               variant: "success",
               duration: 2500,
             })
@@ -494,11 +548,57 @@ export default Plugin.define({
         })
         return
       }
+      if (lower === "refresh" || lower === "reextract" || lower === "sync") {
+        context.ui.toast.show({
+          title: "Focus Anchor",
+          message: "正在结合近期对话重新提炼主题…",
+          variant: "info",
+          duration: 1800,
+        })
+        const res = (await rpc.refreshFocus({ sessionID: rootID })) as {
+          state: FocusRecapSessionState
+        }
+        if (res?.state?.anchor) {
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: `已更新主题：${truncateCols(res.state.anchor.topic, 52)}`,
+            variant: "success",
+            duration: 2500,
+          })
+        }
+        return
+      }
+      if (arg.startsWith("+ ") || arg.startsWith("+")) {
+        const rule = arg.slice(1).trim()
+        if (rule) {
+          await rpc.addFocusRule({ sessionID: rootID, kind: "constraint", rule })
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: `已添加约束：${truncateCols(rule, 48)}`,
+            variant: "success",
+            duration: 2200,
+          })
+          return
+        }
+      }
+      if (arg.startsWith("! ") || arg.startsWith("!") || arg.startsWith("！")) {
+        const rule = arg.slice(1).trim()
+        if (rule) {
+          await rpc.addFocusRule({ sessionID: rootID, kind: "outOfScope", rule })
+          context.ui.toast.show({
+            title: "Focus Anchor",
+            message: `已添加不做项：${truncateCols(rule, 48)}`,
+            variant: "success",
+            duration: 2200,
+          })
+          return
+        }
+      }
 
       await rpc.setFocus({ sessionID: rootID, topic: arg, lock: true })
       context.ui.toast.show({
         title: "Focus Anchor",
-        message: `已锁定主题：${truncate(arg, 48)}`,
+        message: `已锁定主题：${truncateCols(arg, 52)}`,
         variant: "success",
         duration: 2500,
       })
@@ -539,7 +639,9 @@ export default Plugin.define({
           if (!s || !isEnabled()) return false
           if (showFullRecap()) return false
           if (s.running) {
-            return Boolean((focusEnabled() && s.anchor) || s.drift.status !== "unchecked")
+            return Boolean(
+              (focusEnabled() && s.anchor) || s.drift.status !== "unchecked" || s.liveSteps > 0,
+            )
           }
           if (collapsed() && recapEnabled() && s.latestRecap) return true
           if (focusEnabled() && s.anchor?.locked) return true
@@ -549,11 +651,22 @@ export default Plugin.define({
         const borderColor = createMemo(() => {
           const s = st()
           const r = s?.latestRecap
-          if (r?.outcome === "failed" || r?.outcome === "interrupted" || s?.drift.status === "off-track") {
+          if (
+            r?.outcome === "failed" ||
+            r?.outcome === "interrupted" ||
+            s?.drift.status === "off-track"
+          ) {
             return "#EF4444"
           }
-          if (r?.verifyStatus === "failed" || s?.drift.status === "warning" || r?.onTopic === false) {
+          if (
+            r?.verifyStatus === "failed" ||
+            s?.drift.status === "warning" ||
+            r?.onTopic === false
+          ) {
             return "#F59E0B"
+          }
+          if (r?.waitingForUser) {
+            return "#38BDF8"
           }
           return "#22C55E"
         })
@@ -564,11 +677,17 @@ export default Plugin.define({
               {(recapAccessor) => {
                 const r = () => recapAccessor()
                 const s = () => st()!
-                const badge = () => {
-                  if (s().drift.status !== "unchecked") return driftBadge(s().drift.status)
-                  return r().onTopic
-                    ? { label: "✓ 贴合主题", color: "#22C55E" }
-                    : { label: "⚠ 疑似偏离", color: "#F59E0B" }
+                const rightBadge = () => {
+                  if (s().drift.status === "off-track" || s().drift.status === "warning") {
+                    return driftBadge(s().drift.status)
+                  }
+                  if (r().waitingForUser) {
+                    return { label: "❓ 待你确认", color: "#38BDF8" }
+                  }
+                  if (s().drift.status === "aligned" || r().onTopic) {
+                    return { label: "✓ 贴合主题", color: "#22C55E" }
+                  }
+                  return { label: "⚠ 疑似偏离", color: "#F59E0B" }
                 }
 
                 return (
@@ -583,21 +702,23 @@ export default Plugin.define({
                   >
                     <box flexDirection="row" justifyContent="space-between">
                       <text fg={borderColor()}>{recapMetaLine(r())}</text>
-                      <text fg={badge().color}>{`${badge().label}  [/recap]`}</text>
+                      <text fg={rightBadge().color}>{`${rightBadge().label}  [/recap]`}</text>
                     </box>
-                    <text fg={context.theme.text.base}>{`  结论: ${r().summary}`}</text>
+                    <text fg={context.theme.text.base}>{`  结论: ${truncateCols(r().summary, 92)}`}</text>
                     <Show when={Boolean(r().changes)}>
-                      <text fg={context.theme.text.muted}>{`  变动: ${r().changes}`}</text>
+                      <text fg={context.theme.text.muted}>{`  变动: ${truncateCols(r().changes, 92)}`}</text>
                     </Show>
                     <Show when={Boolean(r().nextStep)}>
-                      <text fg="#F59E0B">{`  下步: ${r().nextStep}`}</text>
+                      <text fg={r().waitingForUser ? "#38BDF8" : "#F59E0B"}>
+                        {`  ${r().waitingForUser ? "待确认" : "下步"}: ${truncateCols(r().nextStep, 90)}`}
+                      </text>
                     </Show>
                     <Show when={focusEnabled() && s().anchor}>
                       {(anchorAccessor) => (
                         <text fg={context.theme.text.muted}>
-                          {`  🎯 主题[${anchorAccessor().locked ? "已锁" : "自动"}]: ${truncate(
+                          {`  🎯 主题[${anchorSourceTag(anchorAccessor())}]: ${truncateCols(
                             anchorAccessor().topic,
-                            68,
+                            76,
                           )}  (/focus)`}
                         </text>
                       )}
@@ -618,6 +739,14 @@ export default Plugin.define({
                       ? "#F59E0B"
                       : context.theme.text.muted
 
+                const liveTelemetry = () => {
+                  if (!s().running) return ""
+                  const bits: string[] = []
+                  if (s().liveSteps > 0) bits.push(`${s().liveSteps}步`)
+                  if (s().liveEditedCount > 0) bits.push(`改${s().liveEditedCount}文件`)
+                  return bits.length ? ` · ${bits.join(" · ")}` : ""
+                }
+
                 return (
                   <box
                     flexDirection="row"
@@ -629,18 +758,24 @@ export default Plugin.define({
                     <text fg={stripColor()}>
                       {s().running
                         ? s().anchor
-                          ? `🎯 主题[${s().anchor!.locked ? "已锁" : "自动"}]: ${truncate(s().anchor!.topic, 58)}`
-                          : `🎯 执行守卫运行中`
+                          ? `🎯 主题[${anchorSourceTag(s().anchor!)}]: ${truncateCols(
+                              s().anchor!.topic,
+                              64,
+                            )}${liveTelemetry()}`
+                          : `🎯 执行守卫运行中${liveTelemetry()}`
                         : s().latestRecap && collapsed()
-                          ? `◆ Recap (已折叠): ${truncate(s().latestRecap!.summary, 52)}`
+                          ? `◆ Recap (已折叠): ${truncateCols(s().latestRecap!.summary, 64)}`
                           : s().anchor
-                            ? `🎯 主题[${s().anchor!.locked ? "已锁" : "自动"}]: ${truncate(s().anchor!.topic, 58)}`
+                            ? `🎯 主题[${anchorSourceTag(s().anchor!)}]: ${truncateCols(
+                                s().anchor!.topic,
+                                68,
+                              )}`
                             : ""}
                     </text>
                     <text fg={badge().color}>
                       {s().running
                         ? s().drift.reason
-                          ? `${badge().label}: ${truncate(s().drift.reason, 28)}`
+                          ? `${badge().label}: ${truncateCols(s().drift.reason, 30)}`
                           : `${badge().label}  [/focus]`
                         : collapsed()
                           ? `[/recap 展开]`
@@ -690,7 +825,7 @@ export default Plugin.define({
             },
             {
               id: "focus-recap.focus",
-              title: "设置或管理会话主题锚点与防跑偏设置 (/focus [主题|clear])",
+              title: "管理主题锚点与防跑偏 (/focus [主题|+约束|!不做|refresh|clear])",
               group: "Focus & Recap",
               palette: true,
               slash: { name: "focus", arguments: true },
@@ -759,12 +894,16 @@ function RecapHistoryPanel(props: {
         <text fg="#A78BFA">{"🎯 当前主题锚点 (Focus Anchor)"}</text>
         <Show
           when={state()?.anchor}
-          fallback={<text fg={context.theme.text.muted}>{"  暂未提取到主题锚点，使用 /focus <主题> 可手动锁定"}</text>}
+          fallback={
+            <text fg={context.theme.text.muted}>
+              {"  暂未提取到主题锚点，使用 /focus <主题> 可手动锁定"}
+            </text>
+          }
         >
           {(anchorAccessor) => (
             <>
               <text fg={context.theme.text.base}>
-                {`  [${anchorAccessor().locked ? "已锁定" : "自动提取"}] ${anchorAccessor().topic}`}
+                {`  [${anchorSourceTag(anchorAccessor())}] ${anchorAccessor().topic}`}
               </text>
               <Show when={anchorAccessor().constraints.length > 0}>
                 <text fg={context.theme.text.muted}>
@@ -784,18 +923,29 @@ function RecapHistoryPanel(props: {
       <text fg={context.theme.text.base}>{`最近执行总结 (${history().length})`}</text>
       <Show
         when={history().length > 0}
-        fallback={<text fg={context.theme.text.muted}>{"  暂无执行记录，完成一轮对话后将自动生成 Recap"}</text>}
+        fallback={
+          <text fg={context.theme.text.muted}>{"  暂无执行记录，完成一轮对话后将自动生成 Recap"}</text>
+        }
       >
         <For each={history()}>
           {(item) => (
             <box flexDirection="column" border borderStyle="rounded" paddingLeft={1} paddingRight={1}>
-              <text fg={item.outcome === "failed" ? "#EF4444" : "#22C55E"}>{recapMetaLine(item)}</text>
+              <box flexDirection="row" justifyContent="space-between">
+                <text fg={item.outcome === "failed" ? "#EF4444" : "#22C55E"}>
+                  {recapMetaLine(item)}
+                </text>
+                <Show when={item.waitingForUser}>
+                  <text fg="#38BDF8">{"❓ 待你确认"}</text>
+                </Show>
+              </box>
               <text fg={context.theme.text.base}>{`  结论: ${item.summary}`}</text>
               <Show when={Boolean(item.changes)}>
                 <text fg={context.theme.text.muted}>{`  变动: ${item.changes}`}</text>
               </Show>
               <Show when={Boolean(item.nextStep)}>
-                <text fg="#F59E0B">{`  下步: ${item.nextStep}`}</text>
+                <text fg={item.waitingForUser ? "#38BDF8" : "#F59E0B"}>
+                  {`  ${item.waitingForUser ? "待确认" : "下步"}: ${item.nextStep}`}
+                </text>
               </Show>
             </box>
           )}
