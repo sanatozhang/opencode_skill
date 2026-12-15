@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import {
   ABModeRpc,
@@ -6,6 +6,7 @@ import {
   type ABGetConfigOutput,
   type ABSubagentLiveState,
 } from "./rpc.js"
+import { reconcileRootLiveItems } from "./lib.js"
 
 /**
  * A/B Dual-Model Collaboration Plugin — TUI Live Monitor & Interactive Config Center
@@ -47,6 +48,22 @@ function eventSymbol(kind: ABActivityItem["kind"]): string {
   if (kind === "done") return "✓"
   if (kind === "warn") return "!"
   return "✗"
+}
+
+function shortModel(model: string): string {
+  if (!model) return ""
+  const slash = model.indexOf("/")
+  return slash >= 0 ? model.slice(slash + 1) : model
+}
+
+function truncateLabel(label: string, max = 34): string {
+  if (!label) return ""
+  return label.length > max ? `${label.slice(0, max - 1)}…` : label
+}
+
+function truncateAction(action: string, max = 52): string {
+  if (!action) return ""
+  return action.length > max ? `${action.slice(0, max - 1)}…` : action
 }
 
 type ABLang = "zh" | "en"
@@ -101,7 +118,9 @@ export default Plugin.define({
     const [itemsByChild, setItemsByChild] = createSignal<Record<string, ABSubagentLiveState>>({})
     const [now, setNow] = createSignal(Date.now())
     const [uiLang, setUiLang] = createSignal<ABLang>("zh")
+    const [compactMonitor, setCompactMonitor] = createSignal(true)
     const fetchedRoots = new Set<string>()
+    const snapshotInFlight = new Set<string>()
 
     const tr = (zh: string, en: string) => (uiLang() === "en" ? en : zh)
 
@@ -138,22 +157,37 @@ export default Plugin.define({
       }
     })
 
-    const ensureSnapshot = (rootSessionID: string | undefined) => {
-      if (!rootSessionID || fetchedRoots.has(rootSessionID)) return
+    const refreshSnapshot = (rootSessionID: string | undefined, force = false) => {
+      if (!rootSessionID) return
+      if (!force && fetchedRoots.has(rootSessionID)) return
+      if (snapshotInFlight.has(rootSessionID)) return
+      snapshotInFlight.add(rootSessionID)
       fetchedRoots.add(rootSessionID)
+      const localChildIDs = untrack(() =>
+        Object.values(itemsByChild())
+          .filter((it) => it.rootSessionID === rootSessionID && it.status === "running")
+          .map((it) => it.childSessionID),
+      )
       void rpc
-        .snapshot({ rootSessionID })
+        .snapshot({
+          rootSessionID,
+          ...(localChildIDs.length > 0 ? { childSessionIDs: localChildIDs } : {}),
+        })
         .then((res) => {
-          const list = (res as { items?: ABSubagentLiveState[] })?.items ?? []
-          if (list.length === 0) return
-          setItemsByChild((prev) => {
-            const next = { ...prev }
-            for (const item of list) next[item.childSessionID] = item
-            return next
-          })
+          const payload = res as {
+            items?: ABSubagentLiveState[]
+            checkedChildSessionIDs?: string[]
+          }
+          const list = payload?.items ?? []
+          setItemsByChild((prev) =>
+            reconcileRootLiveItems(prev, rootSessionID, list, payload?.checkedChildSessionIDs),
+          )
         })
         .catch(() => {
           fetchedRoots.delete(rootSessionID)
+        })
+        .finally(() => {
+          snapshotInFlight.delete(rootSessionID)
         })
     }
 
@@ -212,6 +246,7 @@ export default Plugin.define({
       if (cur?.name === PANEL_NAME) {
         context.ui.panel.close()
       } else {
+        refreshSnapshot(resolveSessionID(), true)
         const opened = context.ui.panel.open(PANEL_NAME)
         if (!opened) {
           context.ui.toast.show({
@@ -383,6 +418,30 @@ export default Plugin.define({
           },
           {
             title: L(
+              `Explore 模型（A/B 派发 explore）: ${
+                !c.exploreModel
+                  ? `跟随 Model B (${shortModel(c.modelB)})`
+                  : c.exploreModel === "inherit"
+                    ? "继承 Model A"
+                    : c.exploreModel
+              }`,
+              `Explore Model (A/B explore subagents): ${
+                !c.exploreModel
+                  ? `Model B (${shortModel(c.modelB)})`
+                  : c.exploreModel === "inherit"
+                    ? "Inherit Model A"
+                    : c.exploreModel
+              }`,
+            ),
+            value: "exploreModel",
+            description: L(
+              "A/B 主代理或 Coder 派发 explore 子代理时使用的模型（默认跟随 Model B 并自动带 explore 档位）",
+              "Model used by A/B-spawned explore subagents (default: Model B with explore variant)",
+            ),
+            category: L("模型与流程", "Models & Workflow"),
+          },
+          {
+            title: L(
               `方案盲审模式: ${planReviewModeLabel(c.planReviewMode, curLang)}`,
               `Plan Blind Review: ${planReviewModeLabel(c.planReviewMode, curLang)}`,
             ),
@@ -502,6 +561,18 @@ export default Plugin.define({
             description: L(
               "回车切换 — 说「我们先讨论方案」自动切入 A/B 模式",
               "Toggle — auto-activate A/B mode on planning phrases",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
+          },
+          {
+            title: L(
+              `监控面板紧凑折叠 (/ab-fold): ${compactMonitor() ? "已开启" : "已关闭"}`,
+              `Compact Monitor Folding (/ab-fold): ${compactMonitor() ? "ON" : "OFF"}`,
+            ),
+            value: "toggle:compactMonitor",
+            description: L(
+              "回车切换（仅本机界面，不写配置）— 多子代理并行时折叠为单行卡片 + 单个共享页脚",
+              "Toggle locally (no config write) — fold parallel subagent cards into 1-line rows + shared footer",
             ),
             category: L("护栏与开关", "Guardrails & Toggles"),
           },
@@ -666,6 +737,21 @@ export default Plugin.define({
         }
 
         // Handle toggles inline
+        if (choice === "toggle:compactMonitor") {
+          const nextVal = !compactMonitor()
+          setCompactMonitor(nextVal)
+          context.ui.toast.show({
+            title: "A/B Config",
+            message: L(
+              `监控紧凑折叠已${nextVal ? "开启" : "关闭"}`,
+              `Compact monitor ${nextVal ? "ON" : "OFF"}`,
+            ),
+            variant: "success",
+            duration: 2000,
+          })
+          continue
+        }
+
         if (choice.startsWith("toggle:")) {
           const field = choice.slice("toggle:".length) as
             | "freshCoderReview"
@@ -712,6 +798,86 @@ export default Plugin.define({
               variant: "success",
               duration: 2500,
             })
+          }
+          continue
+        }
+
+        if (choice === "exploreModel") {
+          const currentExplore = c.exploreModel ?? ""
+          const picked = await context.ui.dialog.select({
+            title: L(
+              "选择 A/B 派发 explore 子代理使用的模型 (exploreModel)",
+              "Select Model for A/B `explore` Subagents",
+            ),
+            current:
+              currentExplore === "inherit"
+                ? "inherit"
+                : currentExplore
+                  ? "__custom__"
+                  : "__modelB__",
+            options: [
+              {
+                title: L(
+                  `跟随 Model B（默认：${shortModel(c.modelB)}，自动 explore 档位）`,
+                  `Model B (default: ${shortModel(c.modelB)}, auto explore variant)`,
+                ),
+                value: "__modelB__",
+                description: L(
+                  "A/B 派发的 explore 子代理使用 Model B，省钱且速度更快",
+                  "Route A/B-spawned explore subagents to Model B (cheaper & faster)",
+                ),
+              },
+              {
+                title: L(
+                  `继承 Model A（不覆盖宿主 explore 模型）`,
+                  "Inherit Model A (no override)",
+                ),
+                value: "inherit",
+                description: L(
+                  `不注入 model，保持宿主默认 explore 模型 (${shortModel(c.modelA)})`,
+                  `Do not inject model; keep host default explore model (${shortModel(c.modelA)})`,
+                ),
+              },
+              {
+                title: L("选择自定义模型…", "Pick a custom model…"),
+                value: "__custom__",
+                description: L(
+                  "指定任意 provider/model 或带 #variant",
+                  "Choose any provider/model (optionally with #variant)",
+                ),
+              },
+            ],
+          })
+          if (picked !== undefined) {
+            let nextSpec: string | undefined
+            if (picked === "__modelB__") nextSpec = ""
+            else if (picked === "inherit") nextSpec = "inherit"
+            else if (picked === "__custom__") {
+              const custom = await pickModel(
+                L("选择 explore 自定义模型", "Select custom explore model"),
+                currentExplore !== "inherit" ? currentExplore : "",
+              )
+              if (custom !== undefined) nextSpec = custom
+            } else {
+              nextSpec = picked
+            }
+            if (nextSpec !== undefined && nextSpec !== currentExplore) {
+              await rpc.updateConfig({
+                ...(sessionID ? { sessionID } : {}),
+                exploreModel: nextSpec,
+              })
+              context.ui.toast.show({
+                title: "A/B Config",
+                message:
+                  nextSpec === ""
+                    ? L("explore 模型已恢复为 Model B 默认", "Explore model restored to Model B default")
+                    : nextSpec === "inherit"
+                      ? L("explore 模型已设为继承 Model A", "Explore model set to inherit Model A")
+                      : L(`explore 模型已设为 ${nextSpec}`, `Explore model set to ${nextSpec}`),
+                variant: "success",
+                duration: 2500,
+              })
+            }
           }
           continue
         }
@@ -989,6 +1155,13 @@ export default Plugin.define({
             `验证强度 (effort): ${c.effort}`,
             `Model A: ${c.modelA} (codeReview=${c.reviewMode}, planApproval=${c.planApproval})`,
             `Model B: ${c.modelB} (freshCoderReview=${c.freshCoderReview ? "开" : "关"})`,
+            `Explore 模型: ${
+              !c.exploreModel
+                ? `跟随 Model B (${c.modelB})`
+                : c.exploreModel === "inherit"
+                  ? "继承 Model A"
+                  : c.exploreModel
+            }`,
             `方案盲审: mode=${c.planReviewMode} · ${
               c.planReviewModel ? `C+B (${c.planReviewModel} + ${c.modelB})` : `默认 A+B (${c.modelA} + ${c.modelB})`
             }`,
@@ -1034,11 +1207,26 @@ export default Plugin.define({
       append: "session.composer.top",
       render: (slotProps: { sessionID?: string }) => {
         const rootID = createMemo(() => resolveSessionID(slotProps?.sessionID))
-        createEffect(() => ensureSnapshot(rootID()))
-
         const activeItems = createMemo(() =>
           listForRoot(rootID()).filter((it) => it.status === "running"),
         )
+        const hasActive = createMemo(() => activeItems().length > 0)
+
+        createEffect(() => {
+          refreshSnapshot(rootID(), false)
+        })
+
+        // Self-healing 10s poll: depends ONLY on rootID() and boolean hasActive() so the timer
+        // is never torn down / recreated by 1s clock ticks or array identity changes.
+        createEffect(() => {
+          const rid = rootID()
+          const active = hasActive()
+          if (!rid || !active) return
+          const timer = setInterval(() => {
+            void refreshSnapshot(rid, true)
+          }, 10_000)
+          onCleanup(() => clearInterval(timer))
+        })
 
         const topBorderColor = () => {
           const items = activeItems()
@@ -1074,6 +1262,28 @@ export default Plugin.define({
                   const elapsed = () => formatElapsed(now() - item.startedAt)
                   const idleSec = () => Math.max(0, Math.floor((now() - item.lastActivityAt) / 1000))
                   const isShell = () => item.activeTool === "shell" || item.activeTool === "bash"
+                  const dangerSec = () => (isShell() ? 180 : STALE_DANGER_SEC)
+                  const shortLabel = truncateLabel(item.taskLabel)
+                  const modelShort = shortModel(item.model)
+                  const compactMulti = () => compactMonitor() && activeItems().length >= 2
+                  const compactSingle = () => compactMonitor() && activeItems().length === 1
+                  const urgent = () =>
+                    item.pendingPermissions > 0 ||
+                    item.watchdogNotified ||
+                    idleSec() >= dangerSec()
+                  const headerText = () =>
+                    tr(
+                      `● [${badge.label}${shortLabel ? ` · ${shortLabel}` : ""} · ${modelShort}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件`,
+                      `● [${badge.label}${shortLabel ? ` · ${shortLabel}` : ""} · ${modelShort}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount} steps · ${item.editedCount} files`,
+                    )
+                  const compactStale = () => {
+                    if (item.pendingPermissions > 0) return `🔒 ${item.pendingPermissions}`
+                    if (item.watchdogNotified) return `🔍 ${idleSec()}s`
+                    const s = idleSec()
+                    if (s >= dangerSec()) return `⚠️ ${s}s`
+                    if (s >= STALE_WARN_SEC) return `⏳ ${s}s`
+                    return `${s}s`
+                  }
                   const staleText = () => {
                     if (item.pendingPermissions > 0) {
                       return tr(
@@ -1121,50 +1331,87 @@ export default Plugin.define({
                     if (item.pendingPermissions > 0) return "#F59E0B"
                     if (item.watchdogNotified) return "#A78BFA"
                     const s = idleSec()
-                    const dangerSec = isShell() ? 180 : STALE_DANGER_SEC
-                    if (s >= dangerSec) return "#EF4444"
+                    if (s >= dangerSec()) return "#EF4444"
                     if (s >= STALE_WARN_SEC) return "#F59E0B"
                     return context.theme.text.muted
                   }
                   const tailEvents = () => item.recentEvents.slice(-3)
+                  const eventColor = (ev: ABActivityItem) =>
+                    ev.kind === "error"
+                      ? "#EF4444"
+                      : ev.kind === "warn"
+                        ? "#F59E0B"
+                        : context.theme.text.muted
 
                   return (
-                    <box flexDirection="column">
-                      <box flexDirection="row" justifyContent="space-between">
-                        <text fg={badge.color}>
-                          {tr(
-                            `● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件`,
-                            `● [${badge.label}${item.taskLabel ? ` · ${item.taskLabel}` : ""} · ${item.model}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount} steps · ${item.editedCount} files`,
-                          )}
-                        </text>
-                        <text fg={staleColor()}>{staleText()}</text>
-                      </box>
-                      <text fg={context.theme.text.base}>{`  ▸ ${item.currentAction}`}</text>
-                      <For each={tailEvents()}>
-                        {(ev) => (
-                          <text
-                            fg={
-                              ev.kind === "error"
-                                ? "#EF4444"
-                                : ev.kind === "warn"
-                                  ? "#F59E0B"
-                                  : context.theme.text.muted
-                            }
-                          >
-                            {`    ${eventSymbol(ev.kind)} ${formatClock(ev.time)} ${ev.label}`}
+                    <Show
+                      when={compactMulti()}
+                      fallback={
+                        <Show
+                          when={compactSingle()}
+                          fallback={
+                            <box flexDirection="column">
+                              <box flexDirection="row" justifyContent="space-between">
+                                <text fg={badge.color}>{headerText()}</text>
+                                <text fg={staleColor()}>{staleText()}</text>
+                              </box>
+                              <text fg={context.theme.text.base}>{`  ▸ ${item.currentAction}`}</text>
+                              <For each={tailEvents()}>
+                                {(ev) => (
+                                  <text fg={eventColor(ev)}>
+                                    {`    ${eventSymbol(ev.kind)} ${formatClock(ev.time)} ${ev.label}`}
+                                  </text>
+                                )}
+                              </For>
+                            </box>
+                          }
+                        >
+                          <box flexDirection="column">
+                            <box flexDirection="row" justifyContent="space-between">
+                              <text fg={badge.color}>{headerText()}</text>
+                              <text fg={staleColor()}>{staleText()}</text>
+                            </box>
+                            <text fg={context.theme.text.base}>{`  ▸ ${item.currentAction}`}</text>
+                            <For each={item.recentEvents.slice(-1)}>
+                              {(ev) => (
+                                <text fg={eventColor(ev)}>
+                                  {`    ${eventSymbol(ev.kind)} ${formatClock(ev.time)} ${ev.label}`}
+                                </text>
+                              )}
+                            </For>
+                          </box>
+                        </Show>
+                      }
+                    >
+                      <box flexDirection="column">
+                        <box flexDirection="row" justifyContent="space-between">
+                          <text fg={badge.color}>
+                            {tr(
+                              `● [${badge.label}${shortLabel ? ` · ${shortLabel}` : ""} · ${modelShort}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount}步 · 改${item.editedCount}文件 · ▸ ${truncateAction(item.currentAction)}`,
+                              `● [${badge.label}${shortLabel ? ` · ${shortLabel}` : ""} · ${modelShort}] R${item.round}/${item.maxRounds} · ${elapsed()} · ${item.stepCount} steps · ${item.editedCount} files · ▸ ${truncateAction(item.currentAction)}`,
+                            )}
                           </text>
-                        )}
-                      </For>
-                      <text fg={context.theme.text.muted}>
-                        {tr(
-                          `  /ab-watch 打开实时日志分屏 ([j] 切入子会话 · [k] 中断)  ·  /ab-config 设置菜单`,
-                          `  /ab-watch live log panel ([j] jump · [k] interrupt)  ·  /ab-config settings`,
-                        )}
-                      </text>
-                    </box>
+                          <text fg={staleColor()}>{` ${compactStale()}`}</text>
+                        </box>
+                        <Show when={urgent()}>
+                          <text fg={staleColor()}>{`  ${staleText().trim()}`}</text>
+                        </Show>
+                      </box>
+                    </Show>
                   )
                 }}
               </For>
+              <text fg={context.theme.text.muted}>
+                {compactMonitor()
+                  ? tr(
+                      `  /ab-fold 展开详细 · /ab-watch 实时日志 ([j] 切入子会话 · [k] 中断) · /ab-config 设置`,
+                      `  /ab-fold expand · /ab-watch live log ([j] jump · [k] interrupt) · /ab-config settings`,
+                    )
+                  : tr(
+                      `  /ab-fold 紧凑折叠 · /ab-watch 实时日志 ([j] 切入子会话 · [k] 中断) · /ab-config 设置`,
+                      `  /ab-fold compact · /ab-watch live log ([j] jump · [k] interrupt) · /ab-config settings`,
+                    )}
+              </text>
             </box>
           </Show>
         )
@@ -1181,7 +1428,7 @@ export default Plugin.define({
             lang={uiLang}
             now={now}
             listForRoot={listForRoot}
-            ensureSnapshot={ensureSnapshot}
+            refreshSnapshot={refreshSnapshot}
             onJump={openChildSession}
             onInterrupt={interruptChildSession}
           />
@@ -1189,7 +1436,7 @@ export default Plugin.define({
       ),
     })
 
-    // 3. Register ONLY 2 TUI commands: `/ab-config` (interactive 2-level menu) & `/ab-watch`
+    // 3. Register TUI commands: `/ab-config`, `/ab-watch` & `/ab-fold`
     const disposeAppSlot = context.ui.slot({
       append: "app",
       render: () => {
@@ -1213,6 +1460,25 @@ export default Plugin.define({
               slash: { name: "ab-watch" },
               run: () => toggleWatchPanel(),
             },
+            {
+              id: "ab-mode.fold",
+              title: "切换 A/B 监控面板紧凑折叠模式",
+              group: "A/B Mode",
+              palette: true,
+              slash: { name: "ab-fold" },
+              run: () => {
+                const nextVal = !compactMonitor()
+                setCompactMonitor(nextVal)
+                context.ui.toast.show({
+                  title: "A/B Monitor",
+                  message: nextVal
+                    ? tr("已开启紧凑折叠模式", "Compact monitor enabled")
+                    : tr("已展开详细监控卡片", "Expanded monitor enabled"),
+                  variant: "info",
+                  duration: 1800,
+                })
+              },
+            },
           ],
         }))
         return null
@@ -1235,13 +1501,13 @@ function WatchPanel(props: {
   lang: () => ABLang
   now: () => number
   listForRoot: (rootID: string | undefined) => ABSubagentLiveState[]
-  ensureSnapshot: (rootID: string | undefined) => void
+  refreshSnapshot: (rootID: string | undefined, force?: boolean) => void
   onJump: (childID: string) => void
   onInterrupt: (childID: string) => Promise<void>
 }) {
   const context = usePlugin()
   const isEn = () => props.lang() === "en"
-  createEffect(() => props.ensureSnapshot(props.panel.sessionID))
+  createEffect(() => props.refreshSnapshot(props.panel.sessionID, true))
 
   // Automatically grab keyboard focus when the panel opens so j / k / f / q work immediately!
   onMount(() => {

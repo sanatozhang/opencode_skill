@@ -32,6 +32,8 @@ export interface ABConfigPayload {
   effort: "low" | "medium" | "high"
   modelA: string
   modelB: string
+  /** A/B-spawned `explore` model: "" = Model B, "inherit"/"modelA" = Model A, or provider/model[#variant]. */
+  exploreModel?: string
   planReviewModel: string
   planReviewMode: "auto" | "always" | "off"
   defaultRounds: number
@@ -123,6 +125,7 @@ const ConfigSchema = {
     effort: { type: "string", enum: ["low", "medium", "high"] },
     modelA: { type: "string" },
     modelB: { type: "string" },
+    exploreModel: { type: "string" },
     planReviewModel: { type: "string" },
     planReviewMode: { type: "string", enum: ["auto", "always", "off"] },
     defaultRounds: { type: "number" },
@@ -161,6 +164,7 @@ export const ABModeRpc = Rpc.define({
         type: "object",
         properties: {
           rootSessionID: { type: "string" },
+          childSessionIDs: { type: "array", items: { type: "string" } },
         },
         required: ["rootSessionID"],
         additionalProperties: false,
@@ -169,6 +173,7 @@ export const ABModeRpc = Rpc.define({
         type: "object",
         properties: {
           items: { type: "array", items: SubagentLiveStateSchema },
+          checkedChildSessionIDs: { type: "array", items: { type: "string" } },
         },
         required: ["items"],
         additionalProperties: false,
@@ -227,6 +232,7 @@ export const ABModeRpc = Rpc.define({
           effort: { type: "string", enum: ["low", "medium", "high"] },
           modelA: { type: "string" },
           modelB: { type: "string" },
+          exploreModel: { type: "string" },
           planReviewModel: { type: "string" },
           planReviewMode: { type: "string", enum: ["auto", "always", "off"] },
           defaultRounds: { type: "number" },

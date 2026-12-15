@@ -281,6 +281,98 @@ function isWriteSegment(segment: string, rawSegment: string, allowedRoots: strin
   return false
 }
 
+const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"])
+
+function isInsideQuotes(text: string, index: number): boolean {
+  let quote = ""
+  for (let i = 0; i < index && i < text.length; i++) {
+    const ch = text[i]!
+    if (quote === "'") {
+      if (ch === "'") quote = ""
+      continue
+    }
+    if (ch === "\\") {
+      i++ // skip escaped char outside single quotes
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = ""
+      continue
+    }
+    if (ch === "'" || ch === '"') quote = ch
+  }
+  return quote !== ""
+}
+
+/**
+ * Remove shell heredoc body lines while keeping the opening header line intact
+ * (`cat <<EOF > src/a.ts` keeps `> src/a.ts`). Bodies opened by a shell interpreter
+ * (`sh|bash|zsh|dash|ksh|fish`) are kept intact so payloads like `bash <<'EOF'\nrm -rf src\nEOF`
+ * remain visible to segment/write checks.
+ */
+export function stripHeredocBodies(command: string): string {
+  if (!command || !command.includes("<<")) return command
+  const lines = command.split("\n")
+  const out: string[] = []
+  const pending: string[] = []
+  for (const line of lines) {
+    if (pending.length > 0) {
+      const candidate = line.replace(/\r$/, "").replace(/^[\t ]+/, "")
+      if (candidate === pending[0]) {
+        pending.shift()
+        out.push(line) // keep the closing delimiter line
+      }
+      // Heredoc body lines are dropped.
+      continue
+    }
+
+    const openers: { delim: string; index: number }[] = []
+    const openRe = /<<(?!<)(-?)\s*(?:'([^']+)'|"([^"]+)"|\\([^\s;|&<>]+)|([A-Za-z_][A-Za-z0-9_.-]*))/g
+    let m: RegExpExecArray | null
+    while ((m = openRe.exec(line)) !== null) {
+      if (isInsideQuotes(line, m.index)) continue
+      const delim = m[2] ?? m[3] ?? m[4] ?? m[5]
+      if (delim) openers.push({ delim, index: m.index })
+    }
+    if (openers.length === 0) {
+      out.push(line)
+      continue
+    }
+
+    const openedByShellInterpreter = openers.some((opener) => {
+      // Find the full pipeline containing this heredoc opener (not just the stage left of `<<`),
+      // so `cat <<'EOF' | bash` / `cat <<'EOF' | sh` are recognized as shell-interpreter heredocs.
+      const isBoundary = (i: number): number => {
+        if (isInsideQuotes(line, i)) return 0
+        if (line.startsWith("&&", i) || line.startsWith("||", i)) return 2
+        if (line[i] === ";" || line[i] === "&") return 1
+        return 0
+      }
+      let start = 0
+      for (let i = 0; i < opener.index; i++) {
+        const len = isBoundary(i)
+        if (len > 0) {
+          i += len - 1
+          start = i + 1
+        }
+      }
+      let end = line.length
+      for (let i = opener.index; i < line.length; i++) {
+        if (isBoundary(i) > 0) {
+          end = i
+          break
+        }
+      }
+      const pipeline = line.slice(start, end)
+      return pipeline.split("|").some((stage) => SHELL_INTERPRETERS.has(segmentCommand(stage.trim()).bin))
+    })
+    out.push(line)
+    if (openedByShellInterpreter) continue // keep heredoc bodies intact for shell interpreters
+    for (const opener of openers) pending.push(opener.delim)
+  }
+  return out.join("\n")
+}
+
 export interface WriteShellOptions {
   /** Path prefixes that may be written (redirects / rm / mkdir / tee / ...) without counting as a write. */
   allowedWriteRoots?: string[]
@@ -305,8 +397,12 @@ export function isWriteShellCommand(command: string, opts: WriteShellOptions = {
     if (!inlineInterpreterWritesOnlyAllowedRoots(command, allowedRoots)) return true
   }
 
+  // Strip non-shell-interpreter heredoc bodies so data payloads (`if x > 0:`, `SELECT a > b`) never
+  // look like redirects or write segments; header lines stay intact.
+  const stripped = stripHeredocBodies(command)
+
   // Keep quoted redirect targets (`> "/tmp/x"`) intact, drop test-expression comparisons (`[[ a > b ]]`).
-  const normalized = command
+  const normalized = stripped
     .replace(/(>>?\|?\s*)(["'])([^"'\s]*)\2/g, "$1$3")
     .replace(/\[\[[\s\S]*?\]\]/g, "true")
     .replace(/\$\(\([\s\S]*?\)\)/g, "0")
@@ -783,6 +879,82 @@ export function extractPlanPathFromText(
 }
 
 // ---------------------------------------------------------------------------
+// Subagent live-state helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Determine whether a host session record represents a finished session.
+ *
+ * Active running state is checked FIRST: multi-round resumed coder sessions can still carry a
+ * stale prior-round `outcome` while `time.busy > time.idle`, so outcome alone must never mark them done.
+ */
+export function isSessionDoneFromInfo(info: unknown): { done: boolean; outcome?: string } {
+  if (!info || typeof info !== "object") return { done: false }
+  const obj = info as Record<string, any>
+  const busy = obj?.time?.busy
+  const idle = obj?.time?.idle
+  const status = obj?.status
+
+  if (status === "busy" || status === "running") return { done: false }
+  if (typeof busy === "number" && (typeof idle !== "number" || busy > idle)) return { done: false }
+
+  const rawOutcome = obj?.outcome ?? obj?.idleOutcome ?? obj?.idle_outcome
+  const hasOutcome = Boolean(obj?.outcome || obj?.idleOutcome || obj?.idle_outcome)
+  const idled = typeof idle === "number" && (typeof busy !== "number" || idle >= busy)
+  if (hasOutcome || status === "idle" || idled) {
+    return { done: true, outcome: rawOutcome ?? "idle" }
+  }
+  return { done: false }
+}
+
+/**
+ * Reconcile locally cached live items for `rootSessionID` against authoritative server snapshot items.
+ * Ghost `running` entries are dropped when confirmed by `checkedChildSessionIDs` (or when the server
+ * omits `checkedChildSessionIDs`); entries whose host check hit a transient error are preserved for retry.
+ */
+export function reconcileRootLiveItems<T extends { rootSessionID: string; childSessionID: string; status: string }>(
+  prev: Record<string, T>,
+  rootSessionID: string,
+  serverItems: T[],
+  checkedChildSessionIDs?: string[],
+): Record<string, T> {
+  const checkedSet = checkedChildSessionIDs ? new Set(checkedChildSessionIDs) : undefined
+  const serverByChild = new Map<string, T>()
+  for (const item of serverItems) serverByChild.set(item.childSessionID, item)
+
+  const next: Record<string, T> = {}
+  for (const [key, item] of Object.entries(prev)) {
+    if (item.rootSessionID !== rootSessionID) {
+      next[key] = item
+      continue
+    }
+    if (serverByChild.has(item.childSessionID)) continue // authoritative copy inserted below
+    if (item.status === "running" && (!checkedSet || checkedSet.has(item.childSessionID))) continue // prune ghost
+    next[key] = item
+  }
+  for (const item of serverItems) next[item.childSessionID] = item
+  return next
+}
+
+const EXPLORE_MODEL_SPEC_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._@:/-]*(?:#[A-Za-z0-9][A-Za-z0-9._-]*)?$/
+
+/**
+ * Normalize the `exploreModel` setting: `""` = default Model B routing, `"inherit"` / `"modelA"`
+ * = keep the primary Model A (no override), or a valid `provider/model[#variant]` spec.
+ * Invalid values normalize to `""`.
+ */
+export function parseExploreModelSpec(val: unknown): string {
+  if (typeof val !== "string") return ""
+  const trimmed = val.trim()
+  if (!trimmed) return ""
+  const lower = trimmed.toLowerCase()
+  if (lower === "inherit" || lower === "modela") return "inherit"
+  if (!EXPLORE_MODEL_SPEC_RE.test(trimmed)) return ""
+  return trimmed
+}
+
+// ---------------------------------------------------------------------------
 // Effort levels (verification intensity + model reasoning variant presets)
 // ---------------------------------------------------------------------------
 
@@ -796,6 +968,8 @@ export interface ABEffortPreset {
   modelAVariant: "low" | "medium" | "high"
   modelBVariant: "low" | "medium" | "high"
   reviewVariant: "low" | "medium" | "high"
+  /** Variant applied to A/B-routed `explore` subagents running on Model B or a custom explore model. */
+  exploreVariant: "low" | "medium"
   /** Max LLM turns for read-only blind reviewers before appending a hard converge-now budget nudge. */
   reviewStepBudget: number
   /** Wall-clock budget (ms) for read-only blind reviewers before the same converge-now nudge. */
@@ -810,7 +984,8 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     modelAVariant: "low",
     modelBVariant: "low",
     reviewVariant: "low",
-    reviewStepBudget: 6,
+    exploreVariant: "low",
+    reviewStepBudget: 5,
     reviewTimeBudgetMs: 3 * 60_000,
   },
   medium: {
@@ -821,7 +996,8 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     // Keep Coder at `medium` (NOT `low`) so implementation accuracy & plan fidelity never regress.
     modelBVariant: "medium",
     reviewVariant: "low",
-    reviewStepBudget: 7,
+    exploreVariant: "low",
+    reviewStepBudget: 6,
     reviewTimeBudgetMs: 5 * 60_000,
   },
   high: {
@@ -831,7 +1007,8 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     modelAVariant: "high",
     modelBVariant: "medium",
     reviewVariant: "medium",
-    reviewStepBudget: 11,
+    exploreVariant: "medium",
+    reviewStepBudget: 9,
     reviewTimeBudgetMs: 8 * 60_000,
   },
 }

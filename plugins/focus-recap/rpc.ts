@@ -36,6 +36,7 @@ export interface DriftStatePayload {
 export interface FocusRecapSessionState {
   rootSessionID: string
   running: boolean
+  activeSubagents?: number
   agent: string
   liveSteps: number
   liveEditedCount: number
@@ -127,6 +128,7 @@ const SessionStateSchema = {
   properties: {
     rootSessionID: { type: "string" },
     running: { type: "boolean" },
+    activeSubagents: { type: "number" },
     agent: { type: "string" },
     liveSteps: { type: "number" },
     liveEditedCount: { type: "number" },

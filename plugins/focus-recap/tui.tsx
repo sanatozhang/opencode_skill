@@ -117,6 +117,7 @@ export default Plugin.define({
     const [historyByRoot, setHistoryByRoot] = createSignal<Record<string, RecapEntryPayload[]>>({})
     const [config, setConfig] = createSignal<FocusRecapConfigPayload | null>(null)
     const [collapsed, setCollapsed] = createSignal(false)
+    const [forceExpanded, setForceExpanded] = createSignal(false)
     const fetchedRoots = new Set<string>()
 
     const rpc = context.client.rpc(FocusRecapRpc)
@@ -659,15 +660,31 @@ export default Plugin.define({
       }
       if (arg === "show" || arg === "open") {
         setCollapsed(false)
+        setForceExpanded(true)
         return
       }
       if (arg === "hide" || arg === "close") {
         setCollapsed(true)
+        setForceExpanded(false)
+        return
+      }
+
+      const curState = rootID ? stateByRoot()[rootID] : undefined
+      if ((curState?.activeSubagents ?? 0) > 0 && !forceExpanded()) {
+        setCollapsed(false)
+        setForceExpanded(true)
+        context.ui.toast.show({
+          title: "Recap",
+          message: tr("已展开底部 Recap", "Expanded bottom Recap"),
+          variant: "info",
+          duration: 1800,
+        })
         return
       }
 
       setCollapsed((v) => {
         const next = !v
+        if (next) setForceExpanded(false)
         context.ui.toast.show({
           title: "Recap",
           message: next
@@ -809,6 +826,11 @@ export default Plugin.define({
           return rid ? stateByRoot()[rid] : undefined
         })
 
+        // Auto-expanded recap falls back to auto-collapse once all subagents finish.
+        createEffect(() => {
+          if ((st()?.activeSubagents ?? 0) === 0) setForceExpanded(false)
+        })
+
         const cfg = createMemo(() => config())
 
         const isEnabled = createMemo(() => cfg()?.enabled !== false)
@@ -820,6 +842,7 @@ export default Plugin.define({
           if (!s || !recapEnabled()) return false
           if (s.running) return false
           if (!s.latestRecap) return false
+          if ((s.activeSubagents ?? 0) > 0 && !forceExpanded()) return false
           return !collapsed()
         })
 
@@ -827,6 +850,7 @@ export default Plugin.define({
           const s = st()
           if (!s || !isEnabled()) return false
           if (showFullRecap()) return false
+          if ((s.activeSubagents ?? 0) > 0) return true
           if (s.running) {
             return Boolean(
               (focusEnabled() && s.anchor) || s.drift.status !== "unchecked" || s.liveSteps > 0,
@@ -952,6 +976,17 @@ export default Plugin.define({
                       ? "#F59E0B"
                       : context.theme.text.muted
 
+                const activeSubagentsLine = () => {
+                  const isEn = curLang() === "en"
+                  const n = s().activeSubagents ?? 0
+                  const topic = s().anchor?.topic || s().latestRecap?.summary || ""
+                  const suffix = topic ? ` · ${truncateCols(topic, 60)}` : ""
+                  const count = isEn
+                    ? `${n} subagent${n === 1 ? "" : "s"} running`
+                    : `${n} 个子代理运行中`
+                  return `◆ Recap · ${count}${suffix}`
+                }
+
                 const liveTelemetry = () => {
                   if (!s().running) return ""
                   const isEn = curLang() === "en"
@@ -981,24 +1016,26 @@ export default Plugin.define({
                               curLang(),
                             )}]: ${truncateCols(s().anchor!.topic, 64)}${liveTelemetry()}`
                           : `${curLang() === "en" ? "🎯 Drift Guard active" : "🎯 执行守卫运行中"}${liveTelemetry()}`
-                        : s().latestRecap && collapsed()
-                          ? `◆ Recap (${curLang() === "en" ? "collapsed" : "已折叠"}): ${truncateCols(
-                              s().latestRecap!.summary,
-                              64,
-                            )}`
-                          : s().anchor
-                            ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
-                                s().anchor!,
-                                curLang(),
-                              )}]: ${truncateCols(s().anchor!.topic, 68)}`
-                            : ""}
+                        : (s().activeSubagents ?? 0) > 0
+                          ? activeSubagentsLine()
+                          : s().latestRecap && collapsed()
+                            ? `◆ Recap (${curLang() === "en" ? "collapsed" : "已折叠"}): ${truncateCols(
+                                s().latestRecap!.summary,
+                                64,
+                              )}`
+                            : s().anchor
+                              ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
+                                  s().anchor!,
+                                  curLang(),
+                                )}]: ${truncateCols(s().anchor!.topic, 68)}`
+                              : ""}
                     </text>
                     <text fg={badge().color}>
                       {s().running
                         ? s().drift.reason
                           ? `${badge().label}: ${truncateCols(s().drift.reason, 30)}`
                           : `${badge().label}  [/focus]`
-                        : collapsed()
+                        : collapsed() || (s().activeSubagents ?? 0) > 0
                           ? curLang() === "en"
                             ? `[/recap expand]`
                             : `[/recap 展开]`

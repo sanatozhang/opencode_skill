@@ -289,6 +289,24 @@ function extractSessionIDFromResult(result: any): string | undefined {
   return m ? m[0] : undefined
 }
 
+function isChildSessionDoneFromInfo(info: any): boolean {
+  const status = info?.status
+  const busy = info?.time?.busy
+  const idle = info?.time?.idle
+  if (status === "busy" || status === "running") return false
+  if (typeof busy === "number" && (typeof idle !== "number" || busy > idle)) return false
+  if (
+    info?.outcome ||
+    info?.idleOutcome ||
+    info?.idle_outcome ||
+    status === "idle" ||
+    (typeof idle === "number" && (typeof busy !== "number" || idle >= busy))
+  ) {
+    return true
+  }
+  return false
+}
+
 function extractShellExitCode(result: any): number | undefined {
   if (typeof result?.metadata?.exitCode === "number") return result.metadata.exitCode
   if (typeof result?.metadata?.exit === "number") return result.metadata.exit
@@ -485,6 +503,8 @@ export default Plugin.define({
     const sessionMetaCache = new Map<string, SessionMeta>()
     const activeTurns = new Map<string, TurnTracker>()
     const runningRoots = new Set<string>()
+    const runningChildrenByRoot = new Map<string, Set<string>>()
+    const childLastVerifiedAt = new Map<string, number>()
     const syncedAnchorHashBySession = new Map<string, string>()
     const recapInFlight = new Set<string>()
     const recapRerun = new Map<string, { outcome: RecapOutcome; force: boolean; turn: TurnTracker | undefined }>()
@@ -775,6 +795,7 @@ export default Plugin.define({
       return {
         rootSessionID,
         running: runningRoots.has(rootSessionID),
+        activeSubagents: runningChildrenByRoot.get(rootSessionID)?.size ?? 0,
         agent: meta?.agent ?? "",
         liveSteps: turn?.toolCount ?? 0,
         liveEditedCount: turn?.editedFiles.size ?? 0,
@@ -787,6 +808,44 @@ export default Plugin.define({
     }
 
     let rpcReg: Awaited<ReturnType<typeof ctx.rpc.register<typeof FocusRecapRpc>>> | null = null
+
+    /** Host-verify tracked children (5s cooldown each) and prune any that already finished. */
+    const verifyRunningChildren = async (rootID: string): Promise<void> => {
+      const children = runningChildrenByRoot.get(rootID)
+      if (!children || children.size === 0) return
+      const now = Date.now()
+      const due: string[] = []
+      for (const cid of children) {
+        if (now - (childLastVerifiedAt.get(cid) ?? 0) >= 5_000) due.push(cid)
+      }
+      if (due.length === 0) return
+      const results = await Promise.allSettled(
+        due.map(async (cid) => {
+          const resp = await ctx.session.get({ sessionID: cid })
+          return { cid, info: ((resp as any)?.data ?? resp) as any }
+        }),
+      )
+      let changed = false
+      for (let i = 0; i < results.length; i++) {
+        const cid = due[i]
+        const r = results[i]
+        if (r.status === "fulfilled") {
+          childLastVerifiedAt.set(cid, Date.now())
+          if (isChildSessionDoneFromInfo(r.value.info)) {
+            if (children.delete(cid)) changed = true
+            childLastVerifiedAt.delete(cid)
+          }
+        } else {
+          const msg = String((r.reason as any)?.message ?? r.reason ?? "")
+          if (/not[\s_-]?found|404/i.test(msg)) {
+            if (children.delete(cid)) changed = true
+            childLastVerifiedAt.delete(cid)
+          }
+        }
+      }
+      if (children.size === 0) runningChildrenByRoot.delete(rootID)
+      if (changed) await emitState(rootID)
+    }
 
     const emitState = async (rootSessionID: string): Promise<FocusRecapSessionState> => {
       const state = await buildSessionState(rootSessionID)
@@ -1323,6 +1382,7 @@ export default Plugin.define({
       snapshot: async ({ rootSessionID }) => {
         const meta = await resolveSessionMeta(rootSessionID)
         const rootID = meta.rootSessionID
+        await verifyRunningChildren(rootID)
         const stored = await getStored(rootID)
         const state = await buildSessionState(rootID)
         return {
@@ -1583,7 +1643,8 @@ export default Plugin.define({
           turn = createTurnTracker(turn?.userPrompt ?? "")
           activeTurns.set(rootID, turn)
         }
-        runningRoots.add(rootID)
+        // Child subagent tool calls must not mark the root session itself as running.
+        if (!meta.parentID) runningRoots.add(rootID)
 
         if (toolName === "subagent") {
           const subAgent = String(event?.input?.agent ?? "subagent")
@@ -1598,6 +1659,14 @@ export default Plugin.define({
               agent: subAgent,
               fetchedAt: Date.now(),
             })
+            let children = runningChildrenByRoot.get(rootID)
+            if (!children) {
+              children = new Set<string>()
+              runningChildrenByRoot.set(rootID, children)
+            }
+            children.add(childID)
+            childLastVerifiedAt.set(childID, Date.now())
+            void emitState(rootID)
             // Remember which anchor this (fresh) child was spawned with, so a later resume
             // does not repeat an unchanged anchor block.
             const sentFp =
@@ -1725,6 +1794,16 @@ export default Plugin.define({
       pruneMap(childAnchorHash)
       pruneMap(lastCloseAt)
       if (disabledCleanupDone.size > MAX_TRACKED_SESSIONS) disabledCleanupDone.clear()
+      for (const [root, kids] of runningChildrenByRoot) {
+        if (kids.size === 0) runningChildrenByRoot.delete(root)
+      }
+      if (childLastVerifiedAt.size > MAX_TRACKED_SESSIONS) {
+        const live = new Set<string>()
+        for (const kids of runningChildrenByRoot.values()) for (const cid of kids) live.add(cid)
+        for (const cid of childLastVerifiedAt.keys()) {
+          if (!live.has(cid)) childLastVerifiedAt.delete(cid)
+        }
+      }
     }, 10 * 60 * 1000)
     ;(pruneTimer as any).unref?.()
 
@@ -1762,7 +1841,18 @@ export default Plugin.define({
               evType === "session.idle"
             ) {
               const meta = await resolveSessionMeta(sid)
-              if (meta.parentID || !isOwnedByThisLocation(meta)) continue
+              if (!isOwnedByThisLocation(meta)) continue
+              if (meta.parentID) {
+                const children = runningChildrenByRoot.get(meta.rootSessionID)
+                if (children?.delete(sid)) {
+                  if (children.size === 0) runningChildrenByRoot.delete(meta.rootSessionID)
+                  childLastVerifiedAt.delete(sid)
+                  void emitState(meta.rootSessionID)
+                } else {
+                  childLastVerifiedAt.delete(sid)
+                }
+                continue
+              }
 
               const outcome: RecapOutcome =
                 evType === "session.execution.failed"

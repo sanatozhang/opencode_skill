@@ -418,3 +418,204 @@ test("isWriteShellCommand: allows writing into .opencode/docs/ when in allowedWr
     true,
   )
 })
+
+// ---- Heredoc stripping, session done detection, live reconcile, explore model, presets ----
+import {
+  isSessionDoneFromInfo,
+  parseExploreModelSpec,
+  reconcileRootLiveItems,
+  stripHeredocBodies,
+} from "../plugins/ab-mode/lib.ts"
+
+test("stripHeredocBodies: strips non-interpreter bodies, preserves header and shell-interpreter bodies", () => {
+  const py = "python3 - <<'EOF'\nif x > 0:\n    print(x)\nEOF"
+  assert.equal(stripHeredocBodies(py), "python3 - <<'EOF'\nEOF")
+
+  const cat = "cat <<EOF > src/a.ts\nhello > world\nEOF\necho done"
+  assert.equal(stripHeredocBodies(cat), "cat <<EOF > src/a.ts\nEOF\necho done")
+
+  // Tab-indented closing delimiter with <<-EOF
+  const dashed = "cat <<-EOF > src/a.ts\n\tbody > x\n\tEOF\necho after"
+  assert.equal(stripHeredocBodies(dashed), "cat <<-EOF > src/a.ts\n\tEOF\necho after")
+
+  // Shell-interpreter heredoc body stays intact
+  const bash = "bash <<'EOF'\nrm -rf src/\nEOF"
+  assert.equal(stripHeredocBodies(bash), bash)
+  const sh = "cat foo | sh <<-END\n\techo hi > src/a\nEND"
+  assert.equal(stripHeredocBodies(sh), sh)
+  // Shell interpreter to the RIGHT of the heredoc in the same pipeline also keeps the body
+  const pipedBash = "cat <<'EOF' | bash\nrm -rf src/\nEOF"
+  assert.equal(stripHeredocBodies(pipedBash), pipedBash)
+  const pipedSh = "cat <<'EOF' | sh\necho hi > src/a.ts\nEOF"
+  assert.equal(stripHeredocBodies(pipedSh), pipedSh)
+
+  // Non-interpreter pipeline still strips its heredoc body
+  const pipedGrep = "cat <<'EOF' | grep foo\na > b\nEOF"
+  assert.equal(stripHeredocBodies(pipedGrep), "cat <<'EOF' | grep foo\nEOF")
+
+  // `<<` inside quotes is not treated as a heredoc opener
+  const quoted = 'echo "a << b"\nnext line'
+  assert.equal(stripHeredocBodies(quoted), quoted)
+})
+
+test("isWriteShellCommand: heredoc payload comparisons do not false-positive, interpreter payloads still caught", () => {
+  const reads = [
+    "python3 - <<'EOF'\nif x > 0:\n    print('ok >= 1')\nEOF",
+    "node - <<'EOF'\nconst ok = a > b\nconsole.log(ok)\nEOF",
+    "psql - <<'SQL'\nSELECT * FROM users WHERE id > 5;\nSQL",
+    "cat <<-EOF\n\tvalue > 3\n\tEOF",
+    "cat <<'EOF' | grep foo\na > b\nEOF",
+  ]
+  for (const c of reads) assert.equal(isWriteShellCommand(c), false, c)
+
+  const writes = [
+    "bash <<'EOF'\nrm -rf src/\nEOF",
+    "sh <<EOF\necho hi > src/a.ts\nEOF",
+    "zsh <<'EOF'\ncat <<INNER > src/a.ts\nx\nINNER\nEOF",
+    "cat <<EOF > src/a.ts\nbody > text\nEOF",
+    "cat <<'EOF' | bash\nrm -rf src/\nEOF",
+    "cat <<'EOF' | sh\necho hi > src/a.ts\nEOF",
+    "cat <<'EOF' | bash && echo done\nrm -rf src/\nEOF",
+    "python3 - <<'EOF'\nopen('src/a.py', 'w').write('x')\nEOF",
+    "python3 - <<'EOF'\nopen('src/a.py','w')\nEOF",
+  ]
+  for (const c of writes) assert.equal(isWriteShellCommand(c), true, c)
+
+  // Python heredoc explicitly writing inside an allowed temp root is still not flagged.
+  const roots = [...TEMP_WRITE_ROOTS]
+  assert.equal(
+    isWriteShellCommand("python3 - <<'EOF'\nopen('/tmp/out.log', 'w').write('x')\nEOF", { allowedWriteRoots: roots }),
+    false,
+  )
+  assert.equal(
+    isWriteShellCommand("python3 - <<'EOF'\nopen('src/a.py', 'w').write('x')\nEOF", { allowedWriteRoots: roots }),
+    true,
+  )
+})
+
+test("isSessionDoneFromInfo: active running state wins over stale outcome", () => {
+  // Busy time ahead of idle time with stale prior-round outcome => still running
+  assert.deepEqual(isSessionDoneFromInfo({ outcome: "succeeded", time: { busy: 200, idle: 100 } }), { done: false })
+  // Active status wins even with prior outcome and busy === idle
+  assert.deepEqual(isSessionDoneFromInfo({ status: "running", outcome: "succeeded" }), { done: false })
+  assert.deepEqual(isSessionDoneFromInfo({ status: "busy", outcome: "succeeded", time: { busy: 1, idle: 2 } }), {
+    done: false,
+  })
+  // No idle timestamp yet while busy is present => still running
+  assert.deepEqual(isSessionDoneFromInfo({ time: { busy: 200 } }), { done: false })
+  // Completed by idle >= busy with outcome
+  assert.deepEqual(isSessionDoneFromInfo({ outcome: "succeeded", time: { busy: 100, idle: 200 } }), {
+    done: true,
+    outcome: "succeeded",
+  })
+  // Completed with idle === busy and snake/camel fallback outcomes
+  assert.deepEqual(isSessionDoneFromInfo({ idleOutcome: "failed", time: { busy: 100, idle: 100 } }), {
+    done: true,
+    outcome: "failed",
+  })
+  assert.deepEqual(isSessionDoneFromInfo({ idle_outcome: "interrupted", time: { busy: 100, idle: 120 } }), {
+    done: true,
+    outcome: "interrupted",
+  })
+  assert.deepEqual(isSessionDoneFromInfo({ status: "idle" }), { done: true, outcome: "idle" })
+  assert.deepEqual(isSessionDoneFromInfo({ time: { busy: 100, idle: 150 } }), { done: true, outcome: "idle" })
+  assert.deepEqual(isSessionDoneFromInfo({ time: { idle: 150 } }), { done: true, outcome: "idle" })
+  // Empty / malformed input is not done
+  assert.deepEqual(isSessionDoneFromInfo(null), { done: false })
+  assert.deepEqual(isSessionDoneFromInfo({}), { done: false })
+})
+
+test("reconcileRootLiveItems: prunes confirmed ghosts, preserves transient ones and other roots", () => {
+  type Item = { rootSessionID: string; childSessionID: string; status: string; agent?: string }
+  const prev: Record<string, Item> = {
+    c1: { rootSessionID: "r1", childSessionID: "c1", status: "running", agent: "coder" }, // confirmed ghost
+    c2: { rootSessionID: "r1", childSessionID: "c2", status: "running", agent: "coder" }, // transient error -> preserve
+    c3: { rootSessionID: "r1", childSessionID: "c3", status: "idle", agent: "coder" }, // non-running, not on server -> preserve
+    c4: { rootSessionID: "r1", childSessionID: "c4", status: "running", agent: "coder" }, // updated by server
+    x1: { rootSessionID: "r2", childSessionID: "x1", status: "running", agent: "coder" }, // other root
+  }
+  const server: Item[] = [
+    { rootSessionID: "r1", childSessionID: "c4", status: "idle", agent: "coder" },
+    { rootSessionID: "r1", childSessionID: "c5", status: "running", agent: "explore" },
+  ]
+  const out = reconcileRootLiveItems(prev, "r1", server, ["c1", "c4"])
+  assert.deepEqual(Object.keys(out).sort(), ["c2", "c3", "c4", "c5", "x1"])
+  assert.equal(out.c1, undefined)
+  assert.equal(out.c2?.status, "running")
+  assert.equal(out.c3?.status, "idle")
+  assert.equal(out.c4?.status, "idle")
+  assert.equal(out.c5?.agent, "explore")
+  assert.equal(out.x1?.rootSessionID, "r2")
+  // prev not mutated
+  assert.ok(prev.c1)
+  assert.equal(prev.c4?.status, "running")
+
+  // When checkedChildSessionIDs is omitted, all missing running ghosts are pruned
+  const outNoChecked = reconcileRootLiveItems(
+    {
+      g1: { rootSessionID: "r1", childSessionID: "g1", status: "running" },
+      g2: { rootSessionID: "r1", childSessionID: "g2", status: "error" },
+    },
+    "r1",
+    [],
+  )
+  assert.deepEqual(Object.keys(outNoChecked), ["g2"])
+  // Explicit empty checked list = nothing was confirmed checked, so running entries are preserved
+  const outEmptyChecked = reconcileRootLiveItems(
+    {
+      g1: { rootSessionID: "r1", childSessionID: "g1", status: "running" },
+      g2: { rootSessionID: "r2", childSessionID: "g2", status: "running" },
+    },
+    "r1",
+    [],
+    [],
+  )
+  assert.deepEqual(Object.keys(outEmptyChecked).sort(), ["g1", "g2"])
+  // Checked list not containing ghost -> preserved
+  const outPreserved = reconcileRootLiveItems(
+    { g1: { rootSessionID: "r1", childSessionID: "g1", status: "running" } },
+    "r1",
+    [],
+    ["other"],
+  )
+  assert.equal(outPreserved.g1?.status, "running")
+})
+
+test("parseExploreModelSpec: accepts defaults, inherit/modelA aliases and provider/model[#variant]", () => {
+  assert.equal(parseExploreModelSpec(""), "")
+  assert.equal(parseExploreModelSpec("   "), "")
+  assert.equal(parseExploreModelSpec("inherit"), "inherit")
+  assert.equal(parseExploreModelSpec("INHERIT"), "inherit")
+  assert.equal(parseExploreModelSpec("modelA"), "inherit")
+  assert.equal(parseExploreModelSpec("MODELA"), "inherit")
+  assert.equal(parseExploreModelSpec("  ModelA  "), "inherit")
+  assert.equal(parseExploreModelSpec("llm-v2/deepseek-v4.1-flash-1214#low"), "llm-v2/deepseek-v4.1-flash-1214#low")
+  assert.equal(parseExploreModelSpec("llm-v2/deepseek-v4.1-flash-1214"), "llm-v2/deepseek-v4.1-flash-1214")
+  assert.equal(parseExploreModelSpec("google/gemini-2.5-pro#xhigh"), "google/gemini-2.5-pro#xhigh")
+  // Invalid specs normalize to ""
+  for (const bad of [
+    "not-a-model",
+    "/missing-provider",
+    "provider/",
+    "provider/model#",
+    "provider/model#a#b",
+    "pro vider/model",
+    "provider/model with space",
+    "#variant",
+    123,
+    null,
+    undefined,
+    {},
+  ]) {
+    assert.equal(parseExploreModelSpec(bad), "", String(bad))
+  }
+})
+
+test("EFFORT_PRESETS: exploreVariant and tightened reviewStepBudget", () => {
+  assert.equal(EFFORT_PRESETS.low.exploreVariant, "low")
+  assert.equal(EFFORT_PRESETS.medium.exploreVariant, "low")
+  assert.equal(EFFORT_PRESETS.high.exploreVariant, "medium")
+  assert.equal(EFFORT_PRESETS.low.reviewStepBudget, 5)
+  assert.equal(EFFORT_PRESETS.medium.reviewStepBudget, 6)
+  assert.equal(EFFORT_PRESETS.high.reviewStepBudget, 9)
+})
