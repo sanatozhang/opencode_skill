@@ -2415,8 +2415,6 @@ export default Plugin.define({
 
       const primaryPermissions = [
         { action: "*", resource: "*", effect: "allow" as const },
-        { action: "read", resource: "*.env", effect: "ask" as const },
-        { action: "read", resource: "*.env.*", effect: "ask" as const },
         { action: "read", resource: "*.env.example", effect: "allow" as const },
         { action: "question", resource: "*", effect: "allow" as const },
         { action: "edit", resource: "*", effect: "deny" as const },
@@ -2470,8 +2468,6 @@ export default Plugin.define({
         agent.instructions = buildPlanReviewArchInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
@@ -2490,8 +2486,6 @@ export default Plugin.define({
         agent.instructions = buildPlanReviewImplInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
@@ -2510,8 +2504,6 @@ export default Plugin.define({
         agent.instructions = buildArchitectReviewInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
@@ -2530,8 +2522,6 @@ export default Plugin.define({
         agent.instructions = buildCoderInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "question", resource: "*", effect: "deny" },
           { action: "subagent", resource: "*", effect: "deny" },
@@ -2552,8 +2542,6 @@ export default Plugin.define({
         agent.instructions = buildCoderReviewInstructions()
         agent.permissions = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "edit", resource: "*", effect: "deny" },
           { action: "question", resource: "*", effect: "deny" },
@@ -3322,18 +3310,18 @@ export default Plugin.define({
 
         // Model A (architect / investigator) must not write source code through the shell: that both
         // breaks the A-plans / B-codes contract and burns the expensive model's tokens on coding.
-        // Escalate to the user ("ask") instead of hard-denying, so explicitly requested actions
-        // (e.g. "帮我提交") can still be approved. Temp dirs and plan dirs stay writable.
+        // Hard-deny (never "ask") so automation never stalls on a permission prompt; Model A gets an
+        // actionable error and delegates to `coder`. Temp dirs and plan dirs stay allowed.
         if (event.action === "shell" && isPrimaryABAgent(event.agent) && event.effect !== "deny") {
           const writeCmd = event.resources.find((cmd) =>
             isWriteShellCommand(cmd, { allowedWriteRoots: PRIMARY_ALLOWED_WRITE_ROOTS }),
           )
           if (writeCmd) {
-            event.effect = "ask"
+            event.effect = "deny"
             event.message =
               config.language === "en"
-                ? `[ab-mode] Model A (${event.agent}) wants to run a shell command that modifies files / git / packages: ${writeCmd}\nIn A/B mode source edits should be delegated to '${CODER_AGENT_ID}'. Approve only if you explicitly asked for this.`
-                : `[ab-mode] Model A（${event.agent}）请求执行会修改文件 / git / 依赖的 shell 命令：${writeCmd}\nA/B 模式下源码改动应交给 '${CODER_AGENT_ID}'（Model B）执行；仅当这是你明确要求的操作时再批准。`
+                ? `[ab-mode] Model A (${event.agent}) tried to run a shell command that modifies files / git / packages: ${writeCmd}\nIn A/B mode, source edits, git mutations and package installs must be delegated to the '${CODER_AGENT_ID}' subagent. Writes under /tmp, ${DOCS_REL_DIR}/ and plan dirs are allowed.`
+                : `[ab-mode] Model A（${event.agent}）试图执行会修改文件 / git / 依赖的 shell 命令：${writeCmd}\nA/B 模式下源码改动、git 变更和依赖安装必须交给 '${CODER_AGENT_ID}'（Model B）子代理执行；写入 /tmp、${DOCS_REL_DIR}/ 与计划目录不受限。`
           }
           return
         }

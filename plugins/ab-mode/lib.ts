@@ -97,6 +97,132 @@ export function redirectTargets(unquotedCommand: string): string[] {
 const INTERPRETER_INLINE_RE = /\b(?:python[0-9.]*|node|ruby|perl|deno|bun|php)\s+(?:-[A-Za-z]*[ceE]\b|-\s|-$)/
 const INTERPRETER_WRITE_API_RE =
   /\bopen\s*\([^)]*['"](?:w|a|x|wb|ab|xb|w\+|a\+|r\+)['"]|(?<!std(?:out|err))\.write(?:_text|_bytes)?\s*\(|\bwrite(?:File|FileSync)\s*\(|\bappendFile(?:Sync)?\s*\(|\b(?:unlink|unlinkSync|rmSync|rmdirSync|rmtree|remove|renameSync|copyFileSync)\s*\(|\bFile\.write\b|\bshutil\.(?:move|copy\w*)\s*\(/
+const INTERPRETER_HEREDOC_RE = /<<-?\s*['"]?\w+['"]?/
+
+function unquoteValue(v: string): string {
+  const s = v.trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1)
+  }
+  return s
+}
+
+/** Best-effort variable table from shell `VAR=...` and simple Python `VAR = Path("...")` assignments. */
+function collectInlineVars(command: string): Map<string, string> {
+  const vars = new Map<string, string>()
+  for (const m of command.matchAll(/(?:^|\n)\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|]+)/g)) {
+    vars.set(m[1]!, unquoteValue(m[2]!))
+  }
+  for (const m of command.matchAll(
+    /(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Path|pathlib\.Path|str|File)?\s*\(?\s*("[^"]*"|'[^']*')/g,
+  )) {
+    vars.set(m[1]!, unquoteValue(m[2]!))
+  }
+  return vars
+}
+
+function splitTopLevel(expr: string, sep: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let quote = ""
+  let start = 0
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!
+    if (quote) {
+      if (ch === quote && expr[i - 1] !== "\\") quote = ""
+      continue
+    }
+    if (ch === '"' || ch === "'") quote = ch
+    else if (ch === "(" || ch === "[") depth++
+    else if (ch === ")" || ch === "]") depth--
+    else if (depth === 0 && expr.startsWith(sep, i)) {
+      out.push(expr.slice(start, i))
+      i += sep.length - 1
+      start = i + 1
+    }
+  }
+  out.push(expr.slice(start))
+  return out
+}
+
+/** Resolve common path expressions inside inline scripts (string literals, vars, `A / "b"`, join/Path wrappers). */
+function resolveInlinePathExpr(expr: string, vars: Map<string, string>, depth = 0): string | undefined {
+  if (depth > 8) return undefined
+  let s = expr.trim()
+  if (!s) return undefined
+  if (s.startsWith("(") && s.endsWith(")")) {
+    const inner = resolveInlinePathExpr(s.slice(1, -1), vars, depth + 1)
+    if (inner !== undefined) return inner
+  }
+  const wrapped = s.match(/^(?:Path|pathlib\.Path|str|File)\s*\(\s*([\s\S]*?)\s*\)$/)
+  if (wrapped) return resolveInlinePathExpr(wrapped[1]!, vars, depth + 1)
+  const joined = s.match(/^(?:os\.path\.join|path\.join)\s*\(\s*([\s\S]*?)\s*\)$/)
+  if (joined) {
+    const parts = splitTopLevel(joined[1]!, ",").map((p) => resolveInlinePathExpr(p, vars, depth + 1))
+    if (parts.some((p) => p === undefined)) return undefined
+    return parts.join("/")
+  }
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    const raw = s.slice(1, -1)
+    let unresolved = false
+    const expanded = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, a, b) => {
+      const val = vars.get(a ?? b)
+      if (val === undefined) unresolved = true
+      return val ?? _m
+    })
+    return unresolved ? undefined : expanded
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+    const val = vars.get(s)
+    if (val === undefined) return undefined
+    return resolveInlinePathExpr(val, vars, depth + 1)
+  }
+  const plus = splitTopLevel(s, "+")
+  if (plus.length > 1) {
+    const parts = plus.map((p) => resolveInlinePathExpr(p, vars, depth + 1))
+    if (parts.some((p) => p === undefined)) return undefined
+    return parts.join("")
+  }
+  const div = splitTopLevel(s, " / ")
+  if (div.length > 1) {
+    const parts = div.map((p) => resolveInlinePathExpr(p, vars, depth + 1))
+    if (parts.some((p) => p === undefined)) return undefined
+    return parts.reduce((acc, part) => (acc!.endsWith("/") ? acc! + part!.replace(/^\/+/, "") : `${acc}/${part!.replace(/^\/+/, "")}`))
+  }
+  // Raw shell value substituted from a variable (e.g. `POC=/private/var/folders/...`).
+  if (/^(?:\/|\.\/|~\/)/.test(s)) return s
+  return undefined
+}
+
+/** Extract file-path expressions passed to write APIs in inline interpreter scripts. */
+function extractInlineWriteTargets(command: string): string[] {
+  const targets: string[] = []
+  const push = (expr: string | undefined) => {
+    const s = expr?.trim()
+    if (s && !targets.includes(s)) targets.push(s)
+  }
+  for (const m of command.matchAll(
+    /\bopen\s*\(\s*([\s\S]*?)\s*,\s*(?:mode\s*=\s*)?['"](?:w|a|x|r\+|w\+|a\+|wb|ab|xb)[^'"]*['"]/g,
+  )) push(m[1])
+  for (const m of command.matchAll(/\b(?:writeFileSync|writeFile|appendFileSync|appendFile)\s*\(\s*([^,]+?)\s*,/g)) push(m[1])
+  for (const m of command.matchAll(
+    /\b(?:unlink|unlinkSync|rmSync|rmdirSync|rmtree|remove|renameSync|copyFileSync)\s*\(\s*([^,)]+?)\s*[,)]/g,
+  )) push(m[1])
+  for (const m of command.matchAll(/([A-Za-z0-9_$.()"'/\s-]+?)\.write_(?:text|bytes)\s*\(/g)) push(m[1])
+  return targets
+}
+
+/** True only when every detected inline-interpreter write target is provably inside an allowed root. */
+function inlineInterpreterWritesOnlyAllowedRoots(command: string, allowedRoots: string[]): boolean {
+  if (allowedRoots.length === 0) return false
+  const targets = extractInlineWriteTargets(command)
+  if (targets.length === 0) return false
+  const vars = collectInlineVars(command)
+  return targets.every((expr) => {
+    const resolved = resolveInlinePathExpr(expr, vars)
+    return resolved !== undefined && isAllowedWriteTarget(resolved, allowedRoots)
+  })
+}
 
 /** Binaries whose path arguments are mutated. Allowed when EVERY path argument is inside an allowed root. */
 const PATH_WRITE_BINS = new Set([
@@ -170,14 +296,13 @@ export function isWriteShellCommand(command: string, opts: WriteShellOptions = {
   if (!command || !command.trim()) return false
   const allowedRoots = opts.allowedWriteRoots ?? []
 
-  // Inline interpreter scripts: must look INSIDE quotes / heredocs.
-  if (INTERPRETER_INLINE_RE.test(command) && INTERPRETER_WRITE_API_RE.test(command)) return true
-  if (
-    /<<-?\s*['"]?\w+['"]?/.test(command) &&
-    /\b(?:python[0-9.]*|node|ruby|perl)\b/.test(command) &&
-    INTERPRETER_WRITE_API_RE.test(command)
-  ) {
-    return true
+  // Inline interpreter scripts: must look INSIDE quotes / heredocs. If every write target resolves
+  // into an allowed scratch/plan root (e.g. a heredoc Python script logging to $TMPDIR), don't flag it.
+  const inlineInterpreter =
+    INTERPRETER_INLINE_RE.test(command) ||
+    (INTERPRETER_HEREDOC_RE.test(command) && /\b(?:python[0-9.]*|node|ruby|perl)\b/.test(command))
+  if (inlineInterpreter && INTERPRETER_WRITE_API_RE.test(command)) {
+    if (!inlineInterpreterWritesOnlyAllowedRoots(command, allowedRoots)) return true
   }
 
   // Keep quoted redirect targets (`> "/tmp/x"`) intact, drop test-expression comparisons (`[[ a > b ]]`).

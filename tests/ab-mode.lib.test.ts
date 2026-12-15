@@ -382,6 +382,27 @@ test("isPlanDocPath & extractPlanPathFromText: supports .opencode/docs/plans and
   )
 })
 
+test("isWriteShellCommand: inline interpreter writes into allowed temp roots are not flagged", () => {
+  const roots = [...TEMP_WRITE_ROOTS, ".opencode/plans/"]
+  const tempCmd = [
+    "POC=/private/var/folders/mj/abc/T/opencode/hindsight-poc",
+    "$POC/.venv/bin/python - <<'PYEOF'",
+    'from pathlib import Path',
+    'POC = Path("/private/var/folders/mj/abc/T/opencode/hindsight-poc")',
+    'mlx_log = open(POC / "mlx.log", "w")',
+    "PYEOF",
+  ].join("\n")
+  assert.equal(isWriteShellCommand(tempCmd, { allowedWriteRoots: roots }), false)
+  assert.equal(
+    isWriteShellCommand(`python3 -c "open('/tmp/out.log','w').write('x')"`, { allowedWriteRoots: roots }),
+    false,
+  )
+  const srcCmd = `python3 -c "open('src/a.py','w').write('x')"`
+  assert.equal(isWriteShellCommand(srcCmd, { allowedWriteRoots: roots }), true)
+  const unresolved = `python3 -c "open(unknown_var,'w')"`
+  assert.equal(isWriteShellCommand(unresolved, { allowedWriteRoots: roots }), true)
+})
+
 test("isWriteShellCommand: allows writing into .opencode/docs/ when in allowedWriteRoots", () => {
   const roots = [...TEMP_WRITE_ROOTS, `${DOCS_REL_DIR}/`, ".opencode/plans/"]
   assert.equal(

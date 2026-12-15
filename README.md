@@ -29,7 +29,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - 通过内置 `ab_update_config` 工具，用户在聊天输入框直接说「用 `<model>` 做 C 模型加强 review」「恢复默认 A+B」「这次方案跑盲审 / 跳过方案盲审」「切到全自动」「开启严格白名单」「最大轮数调到 8」等，均**当轮实时生效且严格限定在当前 Session 内**，绝不修改全局 `~/.config/opencode/ab-mode.json` 或影响其他 Tab（修改全局默认请走 `/ab-config`）
 - **可配轮数、用户指令优先**：默认最多 3 轮（仅作无人值守软上限，Review 通过即止）；触顶后用户无需退出 A/B 模式，直接在对话中回复「继续」或「再加 N 轮」即可自动扩容继续执行（最高 20 轮）。对话中的轮数指令必须带「轮 / rounds」字样（如「再加 2 轮」「轮数调到 8」），「把超时调到 30 秒」「增加 3 次重试」这类普通需求不会误改轮数；`/ab --rounds=1` 等**低于默认值的会话级轮数会被保留**，不会被自动抬回默认值
 - **客观审计直达 Model A（准确率护栏）**：Coder 结束后，插件把基于真实工具遥测的审计（实际改动文件、最后一次编辑后是否跑过 build/test/lint 及真实退出码 `PASSED/FAILED/UNKNOWN`、计划第 7 节哪些验证命令没跑、diff 自检、盲自审、越界拦截）**追加到 Architect 下一次工具结果末尾**（也可用 `ab_inspect_subagent` 获取），Model A 以此为准而非 Coder 的自述。只有真实的构建/测试/lint 命令或计划第 7 节命令才算"验证"，拿不到退出码按 `UNKNOWN` 处理
-- **Model A 不写代码（成本护栏）**：Architect / Investigator 通过 shell 修改文件、git 状态或安装依赖时（`sed -i`、重定向写源码、`python -c` 写文件、`git commit` 等）会转为**向你确认**；写入 `/tmp` 等临时目录与计划目录不受影响
+- **Model A 不写代码（成本护栏，无弹窗）**：Architect / Investigator 通过 shell 修改文件、git 状态或安装依赖时（`sed -i`、重定向写源码、`python -c` 写文件、`git commit` 等）会被**插件直接拒绝**并提示改派 `coder` 子代理，不会弹出授权框卡住自动化流程；写入 `/tmp` 等临时目录与计划目录不受影响
 - **零 KV Cache 失效**：Agent 的 instructions / description 对同一语言完全静态（不再插入模型名、模式、轮数等动态值），实时配置只放在会话级 `ab-mode-state` 条目；修改轮数/评审模式等不会重建 Agent prompt，只有模型或语言变化才会 reload Agent；所有插件提示均追加在工具结果末尾
 - **并行多 Coder 防撞护栏**：同波次并发运行多个 `coder` 时，自动检测并拦截对同一文件的并发覆写，防止多分支改动互相覆盖
 - **主界面实时监控 + 自动 Watchdog**：输入框上方展示所有在跑子 Agent 的实时工具与健康度（监控更新按子会话串行、异步执行，不阻塞 Agent 的工具调用）；15 秒巡检一次：子 Agent 静默超过 180 秒（带 timeout 的 shell 命令按其 timeout + 30 秒）且主会话空闲时才唤醒 Architect 自愈；**等待权限审批只在 TUI 提示你，不再唤醒 Model A**（Model A 无法替你审批，唤醒只会浪费 token）
