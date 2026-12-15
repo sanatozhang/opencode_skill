@@ -138,10 +138,20 @@ export default Plugin.define({
       }
     }
 
+    const snapshotInFlight = new Set<string>()
+    /** Stable comparison key: `updatedAt` is wall-clock noise on every snapshot build. */
+    const stateSignature = (state: FocusRecapSessionState): string => {
+      const { updatedAt: _updatedAt, ...rest } = state
+      return JSON.stringify(rest)
+    }
+    const historySignature = (history: RecapEntryPayload[]): string => JSON.stringify(history)
+
     const fetchSnapshot = async (rootSessionID: string | undefined, force = false) => {
       if (!rootSessionID) return
       if (!force && fetchedRoots.has(rootSessionID)) return
+      if (snapshotInFlight.has(rootSessionID)) return
       fetchedRoots.add(rootSessionID)
+      snapshotInFlight.add(rootSessionID)
       try {
         const res = (await rpc.snapshot({ rootSessionID })) as {
           state: FocusRecapSessionState
@@ -155,16 +165,24 @@ export default Plugin.define({
           }
         }
         if (res?.state) {
-          setStateByRoot((prev) => ({ ...prev, [res.state.rootSessionID]: res.state }))
+          const nextState = res.state
+          setStateByRoot((prev) => {
+            const cur = prev[nextState.rootSessionID]
+            if (cur && stateSignature(cur) === stateSignature(nextState)) return prev
+            return { ...prev, [nextState.rootSessionID]: nextState }
+          })
         }
         if (Array.isArray(res?.history)) {
-          setHistoryByRoot((prev) => ({
-            ...prev,
-            [res.state?.rootSessionID ?? rootSessionID]: res.history,
-          }))
+          const key = res.state?.rootSessionID ?? rootSessionID
+          setHistoryByRoot((prev) => {
+            if (historySignature(prev[key] ?? []) === historySignature(res.history)) return prev
+            return { ...prev, [key]: res.history }
+          })
         }
       } catch {
         fetchedRoots.delete(rootSessionID)
+      } finally {
+        snapshotInFlight.delete(rootSessionID)
       }
     }
 
@@ -776,7 +794,14 @@ export default Plugin.define({
 
         createEffect(() => {
           const rid = rootID()
-          if (rid) void fetchSnapshot(rid)
+          if (!rid) return
+          void fetchSnapshot(rid)
+          // RPC `state` events are lost when the server reloads plugins (e.g. after editing a plugin
+          // file) while this TUI stays open: the Recap card then freezes on a stale snapshot forever
+          // (e.g. showing an old "❓ 待你确认" badge while the session is actually busy). Poll the
+          // cheap local snapshot as a self-healing baseline so the card always converges.
+          const poll = setInterval(() => void fetchSnapshot(rid, true), 2500)
+          onCleanup(() => clearInterval(poll))
         })
 
         const st = createMemo(() => {
