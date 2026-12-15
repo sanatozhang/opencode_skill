@@ -255,7 +255,8 @@ function isPlanFilePath(rawPath: string, workdir: string): boolean {
   const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(workdir, rawPath)
   return (
     resolved.startsWith(PLAN_DIR + path.sep) ||
-    resolved.includes(`${path.sep}.opencode${path.sep}plans${path.sep}`)
+    resolved.includes(`${path.sep}.opencode${path.sep}plans${path.sep}`) ||
+    resolved.includes(`${path.sep}.opencode${path.sep}docs${path.sep}plans${path.sep}`)
   )
 }
 

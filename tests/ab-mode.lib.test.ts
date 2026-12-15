@@ -315,7 +315,15 @@ test("EFFORT_PRESETS: reviewer wall-clock budget grows with effort", () => {
   assert.ok(medium.reviewTimeBudgetMs < high.reviewTimeBudgetMs)
 })
 
-import { collectMcpServerNames, mcpToolDenyRules } from "../plugins/ab-mode/lib.ts"
+import {
+  DOCS_ISSUES_REL_DIR,
+  DOCS_PLANS_REL_DIR,
+  DOCS_REL_DIR,
+  collectMcpServerNames,
+  extractPlanPathFromText,
+  isPlanDocPath,
+  mcpToolDenyRules,
+} from "../plugins/ab-mode/lib.ts"
 
 test("collectMcpServerNames + mcpToolDenyRules: V2/V1 shapes, sanitized prefixes, never deny execute", () => {
   const names = collectMcpServerNames([
@@ -330,4 +338,62 @@ test("collectMcpServerNames + mcpToolDenyRules: V2/V1 shapes, sanitized prefixes
   }
   assert.ok(!actions.includes("execute"))
   assert.ok(!actions.some((a) => a === "*" || a === "*_*"))
+})
+
+test("isPlanDocPath & extractPlanPathFromText: supports .opencode/docs/plans and ignores issues/", () => {
+  const workdir = "/Users/me/proj"
+  const legacyDir = "/Users/me/.opencode/plan"
+
+  assert.equal(isPlanDocPath(`${DOCS_PLANS_REL_DIR}/2026-12-15-auth.md`, workdir, legacyDir), true)
+  assert.equal(isPlanDocPath(`${DOCS_REL_DIR}/flat-plan.md`, workdir, legacyDir), true)
+  assert.equal(isPlanDocPath(".opencode/plans/legacy.md", workdir, legacyDir), true)
+  assert.equal(isPlanDocPath("/Users/me/.opencode/plan/proj-auth.md", workdir, legacyDir), true)
+  // Issue/Q&A docs and non-markdown or source files are NOT coding plans:
+  assert.equal(isPlanDocPath(`${DOCS_ISSUES_REL_DIR}/2026-12-15-why-oom.md`, workdir, legacyDir), false)
+  assert.equal(isPlanDocPath(`${DOCS_PLANS_REL_DIR}/notes.txt`, workdir, legacyDir), false)
+  assert.equal(isPlanDocPath("src/index.ts", workdir, legacyDir), false)
+
+  const existing = new Set([
+    "/Users/me/proj/.opencode/docs/issues/2026-12-15-why-oom.md",
+    "/Users/me/proj/.opencode/docs/plans/2026-12-15-fix-oom.md",
+    "/Users/me/proj/.opencode/docs/overview.md",
+    "/Users/me/.opencode/plan/proj-old.md",
+  ])
+  const exists = (p: string) => existing.has(p)
+
+  // Skips issues/ and prefers docs/plans/ over flat docs/
+  assert.equal(
+    extractPlanPathFromText(
+      "Context: .opencode/docs/issues/2026-12-15-why-oom.md, overview: .opencode/docs/overview.md, plan: .opencode/docs/plans/2026-12-15-fix-oom.md",
+      workdir,
+      exists,
+    ),
+    "/Users/me/proj/.opencode/docs/plans/2026-12-15-fix-oom.md",
+  )
+  // Issue doc alone does not match as an execution plan
+  assert.equal(
+    extractPlanPathFromText("See `.opencode/docs/issues/2026-12-15-why-oom.md`", workdir, exists),
+    undefined,
+  )
+  // Legacy ~/.opencode/plan/ still works
+  assert.equal(
+    extractPlanPathFromText("Execute `/Users/me/.opencode/plan/proj-old.md`", workdir, exists),
+    "/Users/me/.opencode/plan/proj-old.md",
+  )
+})
+
+test("isWriteShellCommand: allows writing into .opencode/docs/ when in allowedWriteRoots", () => {
+  const roots = [...TEMP_WRITE_ROOTS, `${DOCS_REL_DIR}/`, ".opencode/plans/"]
+  assert.equal(
+    isWriteShellCommand("mkdir -p .opencode/docs/plans", { allowedWriteRoots: roots }),
+    false,
+  )
+  assert.equal(
+    isWriteShellCommand("echo hi > .opencode/docs/issues/2026-12-15-q.md", { allowedWriteRoots: roots }),
+    false,
+  )
+  assert.equal(
+    isWriteShellCommand("echo hi > src/app.ts", { allowedWriteRoots: roots }),
+    true,
+  )
 })

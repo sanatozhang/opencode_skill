@@ -4,6 +4,9 @@ import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { ABModeRpc, type ABActivityItem, type ABSubagentLiveState } from "./rpc.js"
 import {
+  DOCS_ISSUES_REL_DIR,
+  DOCS_PLANS_REL_DIR,
+  DOCS_REL_DIR,
   EFFORT_PRESETS,
   HARD_MAX_ROUNDS,
   HARD_MIN_ROUNDS,
@@ -12,9 +15,11 @@ import {
   classifyVerifyRun,
   collectDeclaredVariants,
   collectMcpServerNames,
+  extractPlanPathFromText,
   mcpToolDenyRules,
   extractSessionIDFromText,
   formatDurationMs,
+  isPlanDocPath,
   isSessionIDLike,
   isVerifyCommand,
   isWriteShellCommand,
@@ -105,7 +110,12 @@ const CONFIG_DIR = path.join(os.homedir(), ".config", "opencode")
 const CONFIG_FILE = path.join(CONFIG_DIR, "ab-mode.json")
 const OPENCODE_CONFIG_FILE = path.join(CONFIG_DIR, "opencode.json")
 const PLAN_DIR = path.join(os.homedir(), ".opencode", "plan")
-const PRIMARY_ALLOWED_WRITE_ROOTS = [...TEMP_WRITE_ROOTS, `${PLAN_DIR}/`, ".opencode/plans/"]
+const PRIMARY_ALLOWED_WRITE_ROOTS = [
+  ...TEMP_WRITE_ROOTS,
+  `${DOCS_REL_DIR}/`,
+  `${PLAN_DIR}/`,
+  ".opencode/plans/",
+]
 
 type ReviewMode = "hybrid" | "stateful" | "fresh"
 type PlanApprovalMode = "auto" | "first-only" | "confirm"
@@ -124,6 +134,7 @@ const DEFAULT_CONFIG: ABConfig = {
   strictScope: false,
   freshCoderReview: false,
   autoWatchdog: true,
+  autoSaveDocs: true,
   reviewMode: "hybrid",
   planApproval: "first-only",
   primarySkills: [],
@@ -143,6 +154,8 @@ interface ABConfig {
   strictScope: boolean
   freshCoderReview: boolean
   autoWatchdog: boolean
+  /** Auto-save project Q&A/issue docs, A/B plans & post-review plan supplements under `.opencode/docs/`. */
+  autoSaveDocs: boolean
   reviewMode: ReviewMode
   planApproval: PlanApprovalMode
   /**
@@ -170,6 +183,7 @@ interface ABSessionState {
   strictScopeOverride?: boolean
   freshCoderReviewOverride?: boolean
   autoWatchdogOverride?: boolean
+  autoSaveDocsOverride?: boolean
   planPath?: string
   allowedFiles?: string[]
   /** Plan Section 7 verification commands (parsed when a coder is dispatched). */
@@ -418,6 +432,8 @@ function normalizeConfig(raw: unknown): ABConfig {
       : preset.freshCoderReview
   const autoWatchdog =
     typeof obj.autoWatchdog === "boolean" ? obj.autoWatchdog : DEFAULT_CONFIG.autoWatchdog
+  const autoSaveDocs =
+    typeof obj.autoSaveDocs === "boolean" ? obj.autoSaveDocs : DEFAULT_CONFIG.autoSaveDocs
   const language: ABLanguage = obj.language === "en" ? "en" : "zh"
   const reviewMode = parseReviewMode(obj.reviewMode) ?? preset.reviewMode
   const planApproval = parsePlanApproval(obj.planApproval) ?? DEFAULT_CONFIG.planApproval
@@ -443,6 +459,7 @@ function normalizeConfig(raw: unknown): ABConfig {
     strictScope,
     freshCoderReview,
     autoWatchdog,
+    autoSaveDocs,
     reviewMode,
     planApproval,
     primarySkills,
@@ -519,6 +536,8 @@ function normalizeSessionState(raw: unknown, fallbackRounds: number): ABSessionS
         : undefined,
     autoWatchdogOverride:
       typeof obj.autoWatchdogOverride === "boolean" ? obj.autoWatchdogOverride : undefined,
+    autoSaveDocsOverride:
+      typeof obj.autoSaveDocsOverride === "boolean" ? obj.autoSaveDocsOverride : undefined,
     planPath: typeof obj.planPath === "string" ? obj.planPath : undefined,
     allowedFiles: Array.isArray(obj.allowedFiles)
       ? obj.allowedFiles.filter((x): x is string => typeof x === "string" && x.length > 0)
@@ -549,22 +568,6 @@ function displayPath(absPath: string, workdir: string): string {
   const rel = normalizeRelPath(path.relative(workdir, absPath))
   if (rel && !rel.startsWith("..")) return rel
   return absPath
-}
-
-function extractPlanPathFromPrompt(promptText: string, workdir: string): string | undefined {
-  const candidates: string[] = []
-  const re =
-    /(?:~\/|(?:\/[^\s`"'()<>]+)?\/|\.?\/)?\.opencode\/plans?\/[^\s`"'()<>]+?\.md\b/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(promptText)) !== null) {
-    candidates.push(m[0])
-  }
-  for (const raw of candidates) {
-    const expanded = expandHome(raw)
-    const resolved = path.isAbsolute(expanded) ? expanded : path.resolve(workdir, expanded)
-    if (fs.existsSync(resolved)) return resolved
-  }
-  return undefined
 }
 
 function parseAllowedFilesFromPlan(planPath: string, workdir: string): string[] {
@@ -700,7 +703,7 @@ function formatToolAction(toolName: string, input: any, workdir: string): string
  * per-session `ab-mode-state` instruction entry. Changing config therefore never rewrites agent
  * instructions/descriptions (which would invalidate the cached prompt prefix of every session).
  */
-const LIVE_STATE_HEADER = `**Live effective settings** (\`effort\`, Model A / Model B / Model C, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`maxRounds\`) are provided in the \`ab-mode-state\` instruction entry — ALWAYS follow it over any default you may assume. The live round counter and coder \`sessionID\` are NOT in that entry: read them from the latest \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\` note on your subagent tool result.`
+const LIVE_STATE_HEADER = `**Live effective settings** (\`effort\`, Model A / Model B / Model C, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`autoSaveDocs\`, \`maxRounds\`) are provided in the \`ab-mode-state\` instruction entry — ALWAYS follow it over any default you may assume. The live round counter and coder \`sessionID\` are NOT in that entry: read them from the latest \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\` note on your subagent tool result.`
 
 function buildEffortGuidance(): string {
   return `### Verification Intensity (\`ab-mode-state.effort\`: \`low\` | \`medium\` | \`high\`)
@@ -761,14 +764,33 @@ function buildLiveOverrideSection(): string {
   - specifying a 3rd model C to strengthen plan review (e.g. "用 kimi-k3.1-pro 做 C 模型加强 review" / "用 C+B 审方案") or resetting back to \`A + B\`,
   - toggling whether this session runs blind plan review ("这次方案跑盲审" / "跳过方案盲审"),
   - switching Model A's role (\`role: "architect"\` for feature design vs \`role: "investigator"\` for crash/bug root-cause forensics),
-  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, or the round budget (\`maxRounds\` / \`addRounds\` / \`resetRounds\`) —
+  - changing Model A or Model B, switching \`planApproval\` (\`auto\` / \`first-only\` / \`confirm\`), \`reviewMode\` (\`hybrid\` / \`stateful\` / \`fresh\`), \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, \`autoSaveDocs\` ("默认保存文档 / 这次不保存文档"), or the round budget (\`maxRounds\` / \`addRounds\` / \`resetRounds\`) —
   **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call in that turn** so the change takes effect live in **this session only** (subagent model routing, permissions, and guardrails) BEFORE dispatching any subagent!
 - **STRICTLY SESSION-SCOPED**: \`ab_update_config\` NEVER modifies global \`~/.config/opencode/ab-mode.json\` or other tabs/sessions. To change global defaults permanently, direct the user to \`/ab-config\`.
 - If the user says "使用 C 模型来加强 review" without naming a specific model AND \`ab-mode-state.planReviewModel\` is currently empty, call \`ab_update_config({ listModels: true })\` to inspect available models and ask the user once which model to use, then apply it immediately to this session.`
 }
 
 function buildShellRuleSection(): string {
-  return `You MUST NOT edit project source files yourself (your edit permission is restricted to plan docs under ${PLAN_DIR} and .opencode/plans/). Never work around this with shell redirections, \`sed -i\`, inline python/node file writes, package installs, or git mutations — the plugin escalates such shell commands to an explicit user confirmation. Redirecting diagnostic output into temp dirs (\`/tmp\`, \`$TMPDIR\`) is fine. All source-code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent (Model B) — that division of labor is what keeps A/B mode cheap.`
+  return `You MUST NOT edit project source files yourself (your edit permission is restricted to project docs under \`${DOCS_REL_DIR}/\` and legacy plan dirs \`${PLAN_DIR}/\` / \`.opencode/plans/\`). Never work around this with shell redirections, \`sed -i\`, inline python/node file writes, package installs, or git mutations — the plugin escalates such shell commands to an explicit user confirmation. Redirecting diagnostic output into temp dirs (\`/tmp\`, \`$TMPDIR\`) is fine. All source-code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent (Model B) — that division of labor is what keeps A/B mode cheap.`
+}
+
+function buildDocsPersistenceSection(): string {
+  return `### Default Project Documentation Persistence (\`${DOCS_REL_DIR}/\`, Controlled by \`ab-mode-state.autoSaveDocs\`, Default \`true\`)
+When \`ab-mode-state.autoSaveDocs\` is \`true\` (the default), ALWAYS save structured Markdown documents inside the current project under \`${DOCS_REL_DIR}/\` (create parent dirs via \`write\`; update existing docs via \`edit\`, NEVER re-\`write\` an entire existing doc) and cite the saved path in your reply:
+1. **Project-Related Questions & Investigations (\`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\`)**:
+   - Whenever the user asks a substantive project-related question in A/B mode — architecture/codebase Q&A, design trade-off discussion, behavior/performance inquiry, or a bug/crash analysis that concludes without coding (or before deciding to code) — save a concise, evidence-backed Markdown doc to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` with:
+     - **Question / Symptom & Context**
+     - **Findings & Codebase Evidence** (exact \`file:line\`, call/data flow, root cause & confidence for bugs)
+     - **Conclusion, Recommendations & Open Risks**
+   - Skip saving trivial 1-line factual lookups. For follow-up questions on the same topic in this session, \`edit\` and append to the same doc instead of creating duplicates.
+2. **A/B Runtime Plans (\`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` or \`<YYYY-MM-DD>-fix-<slug>.md\`)**:
+   - Save every Architect Execution Plan and Investigator Diagnosis & Fix Plan inside the project under \`${DOCS_PLANS_REL_DIR}/\` by default (use \`${PLAN_DIR}/\` only if the user explicitly asks to store it outside the repo).
+3. **Post-Code-Review Plan Supplement (Append Directly to the Original Plan Doc)**:
+   - When Code Review concludes (before sending your final \`PASS\` report, OR when pausing at the round cap after review rounds), use \`edit\` to append/update a **\`## Post-Review Supplement & Final Outcome\`** section at the end of the original plan file containing:
+     - **Review Summary & Iterations**: rounds used, review mode / blind-review verdict(s), and key blocking issues fixed (\`[Rn-k]\`) or remaining blockers (if paused);
+     - **Plan vs Final Implementation Delta**: deviations, scope adjustments, extra files touched, or design refinements discovered during coding & review (state "Implemented as planned" if none);
+     - **Final Changed Files & Verification Evidence**: actual modified/created files and real post-edit verification results from the Objective Coder Audit / independent re-verification;
+     - **Follow-Ups / Lessons Learned** (optional, brief).`
 }
 
 function buildAuditSection(): string {
@@ -812,16 +834,18 @@ ${buildLiveOverrideSection()}
 
 ${buildEffortGuidance()}
 
+${buildDocsPersistenceSection()}
+
 Follow this 4-phase workflow:
 
 ### Phase 1 — Brainstorm, Clarify Key Decisions & Produce an Anti-Drift Execution Plan
-1. **Explore First (Fast, Parallel & Context-Lean)**: Every token you read stays in YOUR (expensive, slow) context for the rest of the session. For a broad sweep (more than ~5 files, unknown code locations, or large logs) launch 1–3 parallel \`explore\` subagents with precise questions and work from their summaries; read files yourself only for the few exact spots you must reason about. Batch independent \`read\`/\`grep\`/\`glob\` calls in the same turn. Avoid dumping long command output into your context (pipe through \`head\`/\`tail\`/\`grep\`).
+1. **Explore First (Fast, Parallel & Context-Lean)**: Every token you read stays in YOUR (expensive, slow) context for the rest of the session. For a broad sweep (more than ~5 files, unknown code locations, or large logs) launch 1–3 parallel \`explore\` subagents with precise questions and work from their summaries; read files yourself only for the few exact spots you must reason about. Batch independent \`read\`/\`grep\`/\`glob\` calls in the same turn. Avoid dumping long command output into your context (pipe through \`head\`/\`tail\`/\`grep\`). If the user is asking a project-related question / architecture inquiry without requesting code changes yet, answer thoroughly and persist the analysis to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
 2. **Brainstorm & Actively Ask Questions on Critical Decisions (ENCOURAGED)**:
    - Do NOT silently guess on ambiguous requirements, architectural forks, schema/API contract choices, backward-compatibility trade-offs, performance vs simplicity trade-offs, or risky/irreversible changes.
    - Actively raise crisp, focused questions (using the \`question\` tool or concise structured questions) to brainstorm with the user and lock down key decisions BEFORE finalizing the plan.
    - Always ground each question in what you found in the codebase and lead with your recommended option + brief rationale (avoid hollow A/B/C menus without analysis).
    - Skip asking trivial implementation details you can cleanly decide from existing repo conventions.
-3. **Write a Sized-to-Fit, Self-Contained Execution Plan** to \`${PLAN_DIR}/<project>-<slug>.md\` (or \`.opencode/plans/<slug>.md\` if the user prefers in-repo). Keep it tight (compact plan ≈ 60–120 lines, full plan ≈ 150–250 lines): exact paths, contracts and steps — no essays. **When revising the plan (review findings, user feedback, Allowed Files changes) use \`edit\` on the affected sections — NEVER re-\`write\` the whole file** (a full rewrite costs minutes of output tokens).
+3. **Write a Sized-to-Fit, Self-Contained Execution Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-<slug>.md\` only if the user explicitly asks to keep it outside the repo). Keep it tight (compact plan ≈ 60–120 lines, full plan ≈ 150–250 lines): exact paths, contracts and steps — no essays. **When revising the plan (review findings, user feedback, Allowed Files changes) use \`edit\` on the affected sections — NEVER re-\`write\` the whole file** (a full rewrite costs minutes of output tokens).
    - **Compact 4-Section Plan** (use for \`effort === "low"\` OR small \`medium\` tasks < 100 effective lines):
      - **1. Goals, Key Decisions & Non-Goals** (incl. estimated effective lines & Do NOT Touch)
      - **2. Allowed Files & Core Implementation Steps** (exact file paths in backticks + concrete logic/contracts + tests)
@@ -856,7 +880,7 @@ When ALL \`${CODER_AGENT_ID}\` tasks from the current round finish and return \`
 2. **Review Strategy**:
 ${buildReviewModeGuidance()}
 3. **CRITICAL — Rounds are an UPPER BOUND, NOT mandatory:**
-   - **PASS** (no blocking defects: requirements met, logic correct, verification passing): **STOP IMMEDIATELY**, even after Round 1! Do NOT start another round just to nitpick style or consume remaining rounds. Present a concise final report covering what changed, verification results, review summary (including blind review verdict if run), rounds used, and note that the user can run \`/ab --new <next task>\` or reset rounds via \`/ab-config\` (or press \`Tab\` to return to Build).
+   - **PASS** (no blocking defects: requirements met, logic correct, verification passing): **STOP IMMEDIATELY**, even after Round 1! Do NOT start another round just to nitpick style or consume remaining rounds. When \`ab-mode-state.autoSaveDocs\` is \`true\` and a plan doc exists, **FIRST use \`edit\` to append the \`## Post-Review Supplement & Final Outcome\` section to the original plan doc**, THEN present a concise final report covering what changed, verification results, review summary (including blind review verdict if run), rounds used, the updated plan doc path, and note that the user can run \`/ab --new <next task>\` or reset rounds via \`/ab-config\` (or press \`Tab\` to return to Build).
    - **CHANGES_REQUESTED** (real bugs, missed requirements, failing tests, security/correctness issues) AND remaining rounds > 0:
      - Produce a numbered fix list using IDs like \`[R2-1]\`, \`[R2-2]\` with exact file path, line/symbol reference, current defect, and exact expected fix.
      - Re-invoke \`subagent\` with \`agent: "${CODER_AGENT_ID}"\` — for follow-up fixes on a specific module, pass THAT module coder's previous \`sessionID\` so it retains its KV cache & context (multiple independent module fixes may again run in parallel in the same turn as a single round!).
@@ -864,6 +888,7 @@ ${buildReviewModeGuidance()}
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
 If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap (or the last dispatch note shows \`Remaining optional rounds: 0\` and more fixes are needed) during an unattended autonomous loop:
+- If \`ab-mode-state.autoSaveDocs\` is \`true\` and a plan doc exists, append an interim \`## Post-Review Supplement & Final Outcome\` note (current status & remaining blockers) to the plan doc via \`edit\`.
 - Pause automatic dispatch and summarize what is already solid, plus the remaining unresolved blocking issues with exact file references.
 - Do NOT push the user to leave A/B mode! Tell the user they can simply reply **"继续"** (or **"再加 N 轮"**) right here in chat to automatically expand the round budget and keep working in A/B mode, or adjust rounds via \`/ab-config\`.
 
@@ -897,6 +922,8 @@ ${buildLiveOverrideSection()}
 
 ${buildEffortGuidance()}
 
+${buildDocsPersistenceSection()}
+
 Follow this 4-phase forensic workflow:
 
 ### Phase 1 — Read-Only Forensics, Root-Cause Proof & Surgical Fix Plan
@@ -904,11 +931,12 @@ Follow this 4-phase forensic workflow:
    - Inspect stack traces, error logs, crash symbols, surrounding code, callers/callees, concurrency/lifecycle/ownership invariants, and \`git log\` / \`git blame\` on recent changes along the suspect path.
    - Keep your context lean: delegate broad searches (many files / unknown locations / large logs) to parallel \`explore\` subagents and read their summaries; filter long command output with \`head\`/\`tail\`/\`grep\`.
    - Run read-only diagnostic/test commands to check current behavior (redirect scratch output only into \`/tmp\`).
+   - If the user only asks to investigate/explain a project issue without requesting a code fix yet, save the forensic report to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
 2. **Optional Pre-Fix Reproduction Probe (Two-Stage Diagnosis)**:
    - If static code reading CANNOT confirm the root cause (e.g. race condition, subtle state corruption) and the bug is locally reproducible, you MAY first dispatch \`${CODER_AGENT_ID}\` (Model B) for a **reproduction-only probe** — writing ONLY a minimal failing regression test or isolated diagnostic script (NO production code fix yet!) to capture real failure evidence — before finalizing the fix plan. (This consumes one round.)
 3. **Clarify Risky Trade-Offs (Only When Needed)**:
    - If multiple valid fix strategies exist (e.g. backward-compat migration vs strict fail-fast, performance vs locking), raise a crisp grounded question with your recommendation before finalizing the plan.
-4. **Write a Surgical Diagnosis & Fix Plan** to \`${PLAN_DIR}/<project>-fix-<slug>.md\` (or \`.opencode/plans/fix-<slug>.md\`). Keep it tight; revise it later with \`edit\` on the affected sections — never re-\`write\` the whole file:
+4. **Write a Surgical Diagnosis & Fix Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-fix-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-fix-<slug>.md\` only if the user explicitly asks to keep it outside the repo). Keep it tight; revise it later with \`edit\` on the affected sections — never re-\`write\` the whole file:
    - **1. Symptom, Root Cause Analysis, Confidence & Scope Boundaries**:
      - Exact symptom / stack trace / reproduction trigger;
      - **Root-Cause Confidence**: \`Confirmed\` | \`High\` | \`Hypothesis\` (and what remains unverified, if any);
@@ -949,12 +977,12 @@ When \`${CODER_AGENT_ID}\` returns \`<background-result>\`:
 2. **Review Strategy**:
 ${buildReviewModeGuidance()}
 3. **Verdict (Rounds are an UPPER BOUND — stop immediately once trustworthy & verified!)**:
-   - **PASS** (root cause genuinely eliminated, regression test real, independent verification trustworthy & passing): **STOP IMMEDIATELY**. Report concise summary: verified root cause (with confidence), minimal fix made, independent verification results, blind review verdict (if run), and rounds used.
+   - **PASS** (root cause genuinely eliminated, regression test real, independent verification trustworthy & passing): **STOP IMMEDIATELY**. When \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, **FIRST use \`edit\` to append the \`## Post-Review Supplement & Final Outcome\` section to the original fix plan doc**, THEN report concise summary: verified root cause (with confidence), minimal fix made, independent verification results, blind review verdict (if run), rounds used, and the updated plan doc path.
    - **CHANGES_REQUESTED** (unreliable fix, root cause not truly eliminated, weak/missing regression test, re-verification failure, or regression introduced) AND remaining rounds > 0:
      - Produce numbered \`[R2-1]\`, \`[R2-2]\` items with exact \`file:line\`, concrete re-verification failure/defect, and exact required fix; re-invoke \`${CODER_AGENT_ID}\` (reusing its \`sessionID\`) and wait for re-verification.
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
-If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap: pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user they can reply **"继续"** (or **"再加 N 轮"**) right here in chat to expand rounds without leaving A/B mode.
+If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap: if \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, append an interim \`## Post-Review Supplement & Final Outcome\` note (verified progress & remaining blockers) to the plan doc via \`edit\`; then pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user they can reply **"继续"** (or **"再加 N 轮"**) right here in chat to expand rounds without leaving A/B mode.
 
 ${buildAuditSection()}
 
@@ -1138,6 +1166,7 @@ function parseABCommandArgs(rawText: string): {
   planReviewMode?: PlanReviewMode
   reviewMode?: ReviewMode
   strictScope?: boolean
+  autoSaveDocs?: boolean
   planApproval?: PlanApprovalMode
   role?: typeof ARCHITECT_AGENT_ID | typeof INVESTIGATOR_AGENT_ID
   openInNewTab: boolean
@@ -1153,6 +1182,7 @@ function parseABCommandArgs(rawText: string): {
   let planReviewMode: PlanReviewMode | undefined
   let reviewMode: ReviewMode | undefined
   let strictScope: boolean | undefined
+  let autoSaveDocs: boolean | undefined
   let planApproval: PlanApprovalMode | undefined
   let role: typeof ARCHITECT_AGENT_ID | typeof INVESTIGATOR_AGENT_ID | undefined
   let openInNewTab = false
@@ -1227,6 +1257,16 @@ function parseABCommandArgs(rawText: string): {
     }
     if (tok === "--no-strict-scope") {
       strictScope = false
+      i += 1
+      continue
+    }
+    if (tok === "--save-docs") {
+      autoSaveDocs = true
+      i += 1
+      continue
+    }
+    if (tok === "--no-save-docs") {
+      autoSaveDocs = false
       i += 1
       continue
     }
@@ -1316,6 +1356,7 @@ function parseABCommandArgs(rawText: string): {
     planReviewMode,
     reviewMode,
     strictScope,
+    autoSaveDocs,
     planApproval,
     role,
     openInNewTab,
@@ -1472,6 +1513,7 @@ export default Plugin.define({
         state.freshCoderReviewOverride ??
         (hasSessionEffort ? preset.freshCoderReview : config.freshCoderReview)
       const autoWatchdog = state.autoWatchdogOverride ?? config.autoWatchdog
+      const autoSaveDocs = state.autoSaveDocsOverride ?? config.autoSaveDocs
       const hasModelC = Boolean(planReviewModel && parseModelRef(planReviewModel))
       const planReviewArchModel = hasModelC ? planReviewModel : modelA
       const modelAEff = withVariant(modelA, preset.modelAVariant)
@@ -1502,6 +1544,7 @@ export default Plugin.define({
         strictScope,
         freshCoderReview,
         autoWatchdog,
+        autoSaveDocs,
       }
     }
 
@@ -1528,6 +1571,9 @@ export default Plugin.define({
       }
       if (state.autoWatchdogOverride !== undefined) {
         out.push(`autoWatchdog=${state.autoWatchdogOverride ? "on" : "off"}`)
+      }
+      if (state.autoSaveDocsOverride !== undefined) {
+        out.push(`autoSaveDocs=${state.autoSaveDocsOverride ? "on" : "off"}`)
       }
       return out
     }
@@ -1606,6 +1652,9 @@ export default Plugin.define({
         if (typeof raw.autoWatchdog === "boolean") {
           next.autoWatchdog = raw.autoWatchdog
         }
+        if (typeof raw.autoSaveDocs === "boolean") {
+          next.autoSaveDocs = raw.autoSaveDocs
+        }
         const rm = parseReviewMode(raw.reviewMode)
         if (rm) next.reviewMode = rm
         const pa = parsePlanApproval(raw.planApproval)
@@ -1672,6 +1721,10 @@ export default Plugin.define({
           }
           if (typeof raw.autoWatchdog === "boolean" && state.autoWatchdogOverride !== undefined) {
             state.autoWatchdogOverride = undefined
+            stateChanged = true
+          }
+          if (typeof raw.autoSaveDocs === "boolean" && state.autoSaveDocsOverride !== undefined) {
+            state.autoSaveDocsOverride = undefined
             stateChanged = true
           }
           if (typeof raw.defaultRounds === "number") {
@@ -2135,6 +2188,7 @@ export default Plugin.define({
       childID: string,
       audit: CoderAudit,
       freshCoderReviewEnabled: boolean,
+      autoSaveDocsEnabled: boolean,
     ): string[] => {
       const workdir = ctx.location.directory
       const editedDisplay = Array.from(audit.editedFiles).map((p) => displayPath(p, workdir))
@@ -2208,6 +2262,11 @@ export default Plugin.define({
           `- Anti-Lazy Guard warnings triggered: ${audit.lazyHits} (double-check diff for incomplete placeholders)`,
         )
       }
+      if (autoSaveDocsEnabled && audit.planPath) {
+        lines.push(
+          `- Plan doc to supplement after review: ${displayPath(audit.planPath, workdir)} (append \`## Post-Review Supplement & Final Outcome\` via \`edit\` when review concludes)`,
+        )
+      }
       return lines
     }
 
@@ -2215,14 +2274,17 @@ export default Plugin.define({
       const audit = coderAudits.get(childID)
       if (!audit) return []
       let fresh = config.freshCoderReview
+      let autoSaveDocs = config.autoSaveDocs
       if (audit.parentSessionID) {
         try {
-          fresh = getEffectiveConfig(await getSessionState(audit.parentSessionID)).freshCoderReview
+          const eff = getEffectiveConfig(await getSessionState(audit.parentSessionID))
+          fresh = eff.freshCoderReview
+          autoSaveDocs = eff.autoSaveDocs
         } catch {
           // Keep global default.
         }
       }
-      return formatAuditSummary(childID, audit, fresh)
+      return formatAuditSummary(childID, audit, fresh, autoSaveDocs)
     }
 
     const syncSessionInstruction = async (
@@ -2250,6 +2312,7 @@ export default Plugin.define({
             strictScope: eff.strictScope,
             freshCoderReview: eff.freshCoderReview,
             autoWatchdog: eff.autoWatchdog,
+            autoSaveDocs: eff.autoSaveDocs,
             reviewMode: eff.reviewMode,
             planApproval: eff.planApproval,
           },
@@ -2357,6 +2420,9 @@ export default Plugin.define({
         { action: "read", resource: "*.env.example", effect: "allow" as const },
         { action: "question", resource: "*", effect: "allow" as const },
         { action: "edit", resource: "*", effect: "deny" as const },
+        { action: "edit", resource: `${DOCS_REL_DIR}/*`, effect: "allow" as const },
+        { action: "edit", resource: `${DOCS_REL_DIR}/**`, effect: "allow" as const },
+        { action: "edit", resource: `**/${DOCS_REL_DIR}/**`, effect: "allow" as const },
         { action: "edit", resource: `${PLAN_DIR}/*`, effect: "allow" as const },
         { action: "edit", resource: `${PLAN_DIR}/**`, effect: "allow" as const },
         { action: "edit", resource: ".opencode/plans/*", effect: "allow" as const },
@@ -2730,6 +2796,11 @@ export default Plugin.define({
               type: "boolean",
               description: "Session-only toggle for automatic Watchdog subagent monitoring.",
             },
+            autoSaveDocs: {
+              type: "boolean",
+              description:
+                "Session-only toggle for auto-saving project Q&A/issue docs, A/B plans & post-review plan supplements under .opencode/docs/.",
+            },
             maxRounds: {
               type: "number",
               description: "Session-only max autonomous rounds (1-20).",
@@ -2866,6 +2937,11 @@ export default Plugin.define({
             applied.push(`autoWatchdog=${input.autoWatchdog}`)
           }
 
+          if (typeof input?.autoSaveDocs === "boolean") {
+            state.autoSaveDocsOverride = input.autoSaveDocs
+            applied.push(`autoSaveDocs=${input.autoSaveDocs}`)
+          }
+
           if (input?.resetRounds === true) {
             state.roundsUsed = 0
             state.lastWaveKey = undefined
@@ -2926,7 +3002,7 @@ export default Plugin.define({
             `- Model B: ${eff.modelBEff}`,
             `- Plan Review: mode=${eff.planReviewMode}, reviewers=${eff.planReviewers} (${eff.planReviewArchModelEff} + ${eff.planReviewImplModelEff})`,
             `- Plan Approval: ${eff.planApproval} | Code Review: ${eff.reviewMode}`,
-            `- Rounds: ${state.roundsUsed}/${state.maxRounds} | strictScope=${eff.strictScope} | freshCoderReview=${eff.freshCoderReview} | autoWatchdog=${eff.autoWatchdog}`,
+            `- Rounds: ${state.roundsUsed}/${state.maxRounds} | strictScope=${eff.strictScope} | freshCoderReview=${eff.freshCoderReview} | autoWatchdog=${eff.autoWatchdog} | autoSaveDocs=${eff.autoSaveDocs}`,
           ]
           return { content: summaryLines.join("\n") }
         },
@@ -3337,7 +3413,7 @@ export default Plugin.define({
         const state = await getSessionState(sessionID)
         const eff = getEffectiveConfig(state)
         const promptText = String(event?.input?.prompt ?? "")
-        const detectedPlan = extractPlanPathFromPrompt(promptText, ctx.location.directory)
+        const detectedPlan = extractPlanPathFromText(promptText, ctx.location.directory)
         const activePlan = detectedPlan ?? state.planPath
         if (activePlan) {
           state.planPath = activePlan
@@ -3385,6 +3461,27 @@ export default Plugin.define({
         if (!hookMeta.parentID && event?.result && toolName !== "ab_inspect_subagent") {
           const blocks = await collectUndeliveredAudits(sessionID)
           if (blocks.length > 0) appendResultNote(event.result, blocks.join("\n\n"))
+        }
+
+        // (0.5) Auto-track the active plan doc whenever Model A writes/edits a plan file under
+        //       `.opencode/docs/plans/` (or legacy plan dirs), so session state & Coder Audit know it immediately.
+        if (
+          !hookMeta.parentID &&
+          isPrimaryABAgent(hookMeta.agent) &&
+          event?.status === "completed" &&
+          (toolName === "write" || toolName === "edit" || toolName === "patch" || toolName === "apply_patch")
+        ) {
+          const rawP = event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
+          if (typeof rawP === "string" && isPlanDocPath(rawP, workdir, PLAN_DIR)) {
+            const absPlan = canonicalPath(rawP, workdir)
+            const state = await getSessionState(sessionID)
+            state.planPath = absPlan
+            const parsedAllowed = parseAllowedFilesFromPlan(absPlan, workdir)
+            if (parsedAllowed.length > 0) state.allowedFiles = parsedAllowed
+            const parsedVerify = parseVerifyCommandsFromPlan(absPlan)
+            if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
+            await saveSessionState(sessionID, state)
+          }
         }
 
         // (a) Architect / Coder dispatched a tracked subagent
@@ -4072,6 +4169,7 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
             planReviewModeOverride: parsed.planReviewMode,
             reviewModeOverride: parsed.reviewMode,
             strictScopeOverride: parsed.strictScope,
+            autoSaveDocsOverride: parsed.autoSaveDocs,
             planApprovalOverride: parsed.planApproval,
             planPath: undefined,
             allowedFiles: undefined,
@@ -4136,7 +4234,9 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
 - 计划审批策略：\`${eff.planApproval}\` · 最大上限：\`${state.maxRounds}\` 轮（Review 通过即止）
 - A 侧 Code Review：\`${eff.reviewMode}\` · B 盲自审：\`${
                 eff.freshCoderReview ? "开" : "关"
-              }\` · 白名单锁范围：\`${eff.strictScope ? "开" : "关"}\`
+              }\` · 白名单锁范围：\`${eff.strictScope ? "开" : "关"}\` · 默认存文档：\`${
+                eff.autoSaveDocs ? `${DOCS_REL_DIR}/` : "关"
+              }\`
 - 切换档位/角色：\`/ab --low\`（极速）、\`/ab --medium\`（默认）、\`/ab --high\`（全量严检）、\`/ab --debug\`（根因排查），或按 \`Tab\` 切换
 - 对话框实时覆盖任意配置（仅当前 Session 生效，不改全局）：如「开 high 全面检查」「降到 low 极速跑完」「用 kimi-k3.1-pro 做 C 模型加强 review」；改全局配置走 \`/ab-config\`
 

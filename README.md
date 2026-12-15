@@ -38,8 +38,12 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   { "experimental": { "subagent_depth": 2 } }
   ```
   （未配置时插件会自动优雅降级为 Coder 本地 `git diff` 自检，不反复报错）
+- **项目内文档默认持久化（`.opencode/docs/`，`autoSaveDocs` 默认开启）**
+  - **项目相关问题与排查**：在 `ab-mode`（`Architect` / `Investigator`）中分析项目架构、代码原理或独立排查问题时，默认保存至项目内 `.opencode/docs/issues/<YYYY-MM-DD>-<slug>.md`
+  - **A/B 运行时方案**：`Architect` 执行计划与 `Investigator` 根因修复方案默认保存至 `.opencode/docs/plans/<YYYY-MM-DD>-<slug>.md`（或 `<YYYY-MM-DD>-fix-<slug>.md`），同时兼容历史 `~/.opencode/plan/` 与 `.opencode/plans/`
+  - **Review Code 后的方案补充**：Code Review 通过（或达到轮数上限暂停）时，自动用 `edit` 将 `## Post-Review Supplement & Final Outcome`（Review 结论与迭代修复项、原方案与最终实现差异、实际改动文件与客观验证证据）**直接追加到原方案文档末尾**，一份文档沉淀完整生命周期；并在 `Objective Coder Audit` 中附带提醒
 - **极简命令面（3 个命令）**
-  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--low`/`--fast`/`--medium`/`--high` 验证强度、`--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
+  - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--low`/`--fast`/`--medium`/`--high` 验证强度、`--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--save-docs`/`--no-save-docs`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）
   - `/ab-watch`：开关实时子 Agent 日志分屏（快捷键 `j` 跳入、`k` 中断、`f` 全屏、`q` 关闭）
 
@@ -113,6 +117,7 @@ cp ab-mode.example.json ~/.config/opencode/ab-mode.json
 | `freshCoderReview` | `false` | Model B 交付前是否启用零上下文 `coder-review` |
 | `strictScope` | `false` | 是否开启 Plan 文件白名单硬拦截 |
 | `autoWatchdog` | `true` | 后台 Watchdog 自动巡检卡死/待授权子 Agent |
+| `autoSaveDocs` | `true` | 默认保存项目问题分析、A/B 方案与 Review 后补充到项目内 `.opencode/docs/` |
 | `primarySkills` | `[]` | A/B 模式下 Architect / Investigator 仍可加载的 skill id 白名单（默认全部隐藏） |
 
 > **Context 瘦身**：A/B 模式的所有 agent 默认 `deny` 全部 skill（不再注入 74 个 skill 的目录，约 3 万字符）；`coder` 与 4 个盲审子 Agent 额外按 `<server>_*` 禁掉全部 MCP 工具，以及 `ab_*` 控制工具。实测 coder 首轮输入约 7k token。**注意不要直接 deny `execute`**：关掉 codemode 后 host 会把所有 MCP 工具平铺成独立工具，实测 coder 输入会涨到 77k token。确实需要某个 skill 时，把它的 id 加进 `primarySkills`。

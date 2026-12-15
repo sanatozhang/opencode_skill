@@ -12,6 +12,10 @@ import path from "node:path"
 export const HARD_MIN_ROUNDS = 1
 export const HARD_MAX_ROUNDS = 20
 
+export const DOCS_REL_DIR = ".opencode/docs"
+export const DOCS_PLANS_REL_DIR = ".opencode/docs/plans"
+export const DOCS_ISSUES_REL_DIR = ".opencode/docs/issues"
+
 export type VerifyOutcome = "passed" | "failed" | "unknown"
 
 // ---------------------------------------------------------------------------
@@ -591,6 +595,66 @@ export function readPlanFile(planPath: string): string {
   } catch {
     return ""
   }
+}
+
+function expandHomeDir(p: string): string {
+  return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p
+}
+
+/**
+ * True when `rawPath` points to an A/B execution / fix plan markdown file:
+ * - `<workdir>/.opencode/docs/plans/.../*.md` (default in-project location)
+ * - `<workdir>/.opencode/docs/<file>.md` (flat under `.opencode/docs/`, excluding `issues/`)
+ * - `<workdir>/.opencode/plans/.../*.md` (legacy in-project location)
+ * - `<legacyPlanDir>/.../*.md` (legacy `~/.opencode/plan/`)
+ */
+export function isPlanDocPath(rawPath: string, workdir: string, legacyPlanDir: string): boolean {
+  if (!rawPath || !rawPath.trim().toLowerCase().endsWith(".md")) return false
+  const expanded = expandHomeDir(rawPath.trim())
+  const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(workdir, expanded)
+  const norm = resolved.replace(/\\/g, "/")
+  const normLegacy = path.resolve(legacyPlanDir).replace(/\\/g, "/").replace(/\/+$/, "")
+  if (normLegacy && norm.startsWith(`${normLegacy}/`)) return true
+
+  const normWorkdir = path.resolve(workdir).replace(/\\/g, "/").replace(/\/+$/, "")
+  const rel = norm.startsWith(`${normWorkdir}/`) ? norm.slice(normWorkdir.length + 1) : ""
+  if (rel) {
+    if (rel.startsWith(`${DOCS_ISSUES_REL_DIR}/`)) return false
+    if (rel.startsWith(`${DOCS_PLANS_REL_DIR}/`)) return true
+    if (rel.startsWith(`${DOCS_REL_DIR}/`)) return true
+    if (rel.startsWith(".opencode/plans/")) return true
+  }
+  return norm.includes("/.opencode/plans/") || norm.includes("/.opencode/docs/plans/")
+}
+
+const PLAN_PATH_IN_TEXT_RE =
+  /(?:~\/|(?:\/[^\s`"'()<>]+)?\/|\.?\/)?\.opencode\/(?:docs\/(?!issues\/)|plans?\/)[^\s`"'()<>]+?\.md\b/g
+
+/**
+ * Extract an existing plan file path referenced in a prompt. Prefers `.opencode/docs/plans/`
+ * over other locations when multiple paths appear, and never treats `.opencode/docs/issues/` as a plan.
+ */
+export function extractPlanPathFromText(
+  promptText: string,
+  workdir: string,
+  exists: (absPath: string) => boolean = fs.existsSync,
+): string | undefined {
+  if (!promptText) return undefined
+  const candidates: string[] = []
+  let m: RegExpExecArray | null
+  PLAN_PATH_IN_TEXT_RE.lastIndex = 0
+  while ((m = PLAN_PATH_IN_TEXT_RE.exec(promptText)) !== null) {
+    candidates.push(m[0])
+  }
+  const existing: string[] = []
+  for (const raw of candidates) {
+    const expanded = expandHomeDir(raw)
+    const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(workdir, expanded)
+    if (exists(resolved)) existing.push(resolved)
+  }
+  if (existing.length === 0) return undefined
+  const preferred = existing.find((p) => p.replace(/\\/g, "/").includes(`/${DOCS_PLANS_REL_DIR}/`))
+  return preferred ?? existing[0]
 }
 
 // ---------------------------------------------------------------------------

@@ -41,6 +41,8 @@ export interface ABConfigPayload {
   autoWatchdog: boolean
   reviewMode: "hybrid" | "stateful" | "fresh"
   planApproval: "auto" | "first-only" | "confirm"
+  /** Auto-save project Q&A/issue docs, A/B plans & post-review plan supplements under `.opencode/docs/`. */
+  autoSaveDocs?: boolean
   /** Skill IDs Architect / Investigator may load (all others hidden). Optional for older clients. */
   primarySkills?: string[]
 }
@@ -130,6 +132,7 @@ const ConfigSchema = {
     autoWatchdog: { type: "boolean" },
     reviewMode: { type: "string", enum: ["hybrid", "stateful", "fresh"] },
     planApproval: { type: "string", enum: ["auto", "first-only", "confirm"] },
+    autoSaveDocs: { type: "boolean" },
     primarySkills: { type: "array", items: { type: "string" } },
   },
   required: [
@@ -233,6 +236,7 @@ export const ABModeRpc = Rpc.define({
           autoWatchdog: { type: "boolean" },
           reviewMode: { type: "string", enum: ["hybrid", "stateful", "fresh"] },
           planApproval: { type: "string", enum: ["auto", "first-only", "confirm"] },
+          autoSaveDocs: { type: "boolean" },
         },
         additionalProperties: false,
       },

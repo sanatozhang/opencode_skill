@@ -10,6 +10,7 @@
   "strictScope": false,
   "freshCoderReview": false,
   "autoWatchdog": true,
+  "autoSaveDocs": true,
   "reviewMode": "hybrid",
   "planApproval": "first-only",
   "primarySkills": []

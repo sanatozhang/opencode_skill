@@ -483,6 +483,18 @@ export default Plugin.define({
           },
           {
             title: L(
+              `默认保存项目文档 (.opencode/docs): ${c.autoSaveDocs !== false ? "已开启" : "已关闭"}`,
+              `Auto-Save Project Docs (.opencode/docs): ${c.autoSaveDocs !== false ? "ON" : "OFF"}`,
+            ),
+            value: "toggle:autoSaveDocs",
+            description: L(
+              "回车切换 — 自动保存项目问题分析、A/B 方案与 Review 后补充到项目内 .opencode/docs/",
+              "Toggle — persist project Q&A/issues, A/B plans & post-review supplements under .opencode/docs/",
+            ),
+            category: L("护栏与开关", "Guardrails & Toggles"),
+          },
+          {
+            title: L(
               `自然语言自动识别: ${c.autoTrigger ? "已开启" : "已关闭"}`,
               `Natural-Language Auto-Trigger: ${c.autoTrigger ? "ON" : "OFF"}`,
             ),
@@ -659,8 +671,10 @@ export default Plugin.define({
             | "freshCoderReview"
             | "strictScope"
             | "autoWatchdog"
+            | "autoSaveDocs"
             | "autoTrigger"
-          const nextVal = !c[field]
+          const currentVal = field === "autoSaveDocs" ? c.autoSaveDocs !== false : Boolean(c[field])
+          const nextVal = !currentVal
           await rpc.updateConfig({
             ...(sessionID ? { sessionID } : {}),
             [field]: nextVal,
