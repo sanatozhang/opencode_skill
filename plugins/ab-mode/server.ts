@@ -12,6 +12,9 @@ import {
   HARD_MIN_ROUNDS,
   TEMP_WRITE_ROOTS,
   applyDefaultVariant,
+  buildCoderSelfReflectionNudge,
+  buildPlanSelfCheckNudge,
+  buildPostCoderReviewNudge,
   classifyVerifyRun,
   collectDeclaredVariants,
   collectMcpServerNames,
@@ -31,6 +34,7 @@ import {
   parseRoundDirective,
   parseVerifyCommandsFromPlanContent,
   readPlanFile,
+  shouldTriggerCoderSelfReflection,
   type ABEffort,
   type PathKind,
   type VerifyOutcome,
@@ -220,6 +224,8 @@ interface CoderAudit {
   lastDiffSeq: number
   freshReviewsTotal: number
   freshReviewsThisRound: number
+  /** Stage A self-reflection nudges appended this round (caps default medium at 1 per round). */
+  selfReflectionNudgesThisRound: number
   verifyCommands: Array<{ cmd: string; status: VerifyOutcome; exitCode?: number }>
   /** Exact commands from the plan's Section 7 (Verification Commands). */
   planVerifyCommands: string[]
@@ -1421,6 +1427,7 @@ export default Plugin.define({
     const hugeReadNudged = new Set<string>()
     const architectContextNudged = new Set<string>()
     const contextWatermarkNudged = new Set<string>()
+    const planSelfCheckNudged = new Set<string>()
 
     // Live subagent telemetry keyed by childSessionID (pushed to TUI via ABModeRpc)
     const liveStates = new Map<string, ABSubagentLiveState>()
@@ -2197,6 +2204,7 @@ export default Plugin.define({
         const lines = await auditLinesFor(childID)
         if (lines.length > 0) blocks.push(lines.join("\n"))
       }
+      if (blocks.length > 0) blocks.push(buildPostCoderReviewNudge(config.language))
       // Architect 180k context high-watermark notice (at most once per root session)
       if (blocks.length > 0 && !contextWatermarkNudged.has(rootSessionID)) {
         try {
@@ -2273,6 +2281,7 @@ export default Plugin.define({
         lastDiffSeq: 0,
         freshReviewsTotal: 0,
         freshReviewsThisRound: 0,
+        selfReflectionNudgesThisRound: 0,
         verifyCommands: [],
         planVerifyCommands,
         planVerifyObserved: new Map(),
@@ -3644,6 +3653,7 @@ export default Plugin.define({
         if (targetChildID && coderAudits.has(targetChildID)) {
           const audit = coderAudits.get(targetChildID)!
           audit.freshReviewsThisRound = 0
+          audit.selfReflectionNudgesThisRound = 0
           audit.planPath = state.planPath
           if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
           if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
@@ -3690,6 +3700,11 @@ export default Plugin.define({
             const parsedVerify = parseVerifyCommandsFromPlan(absPlan)
             if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
             await saveSessionState(sessionID, state)
+            const planNudgeKey = `${sessionID}:${absPlan}`
+            if (toolName === "write" && event?.result && !planSelfCheckNudged.has(planNudgeKey)) {
+              planSelfCheckNudged.add(planNudgeKey)
+              appendResultNote(event.result, buildPlanSelfCheckNudge(config.language))
+            }
           }
         }
 
@@ -3736,6 +3751,7 @@ export default Plugin.define({
               audit.parentSessionID = sessionID
               audit.planPath = state.planPath
               audit.freshReviewsThisRound = 0
+              audit.selfReflectionNudgesThisRound = 0
               if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
               if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
               void upsertLiveActivity(childSessionID, {
@@ -4049,18 +4065,23 @@ export default Plugin.define({
             ? getEffectiveConfig(rootStateForCoder).freshCoderReview
             : config.freshCoderReview
           if (
-            audit.editedFiles.size > 0 &&
-            audit.lastVerifySeq >= audit.lastEditSeq &&
-            audit.lastVerifyStatus === "passed" &&
-            audit.lastDiffSeq >= audit.lastEditSeq &&
-            effFreshForCoder &&
-            audit.freshReviewsThisRound === 0 &&
-            audit.stageBNudgedEditSeq !== audit.lastEditSeq
+            shouldTriggerCoderSelfReflection({
+              editedCount: audit.editedFiles.size,
+              lastEditSeq: audit.lastEditSeq,
+              lastVerifySeq: audit.lastVerifySeq,
+              lastVerifyStatus: audit.lastVerifyStatus,
+              lastDiffSeq: audit.lastDiffSeq,
+              stageBNudgedEditSeq: audit.stageBNudgedEditSeq,
+              freshCoderReview: effFreshForCoder,
+              freshReviewsThisRound: audit.freshReviewsThisRound,
+              selfReflectionNudgesThisRound: audit.selfReflectionNudgesThisRound,
+            })
           ) {
             audit.stageBNudgedEditSeq = audit.lastEditSeq
+            audit.selfReflectionNudgesThisRound += 1
             appendResultNote(
               event.result,
-              `[ab-mode STAGE A SELF-REFLECTION] 验证与 \`git diff\` 均已通过。请你现在结合当前全部代码和执行计划，认真查找是否存在 bug、边界遗漏，以及在计划范围内能否做得更好？如有可修复/可优化点，请先改完并复测；确认已做到最好之后，立即单开一个全新无上下文的 \`${CODER_REVIEW_AGENT_ID}\` subagent 对代码进行独立 review！`,
+              buildCoderSelfReflectionNudge(config.language, effFreshForCoder, CODER_REVIEW_AGENT_ID),
             )
           }
         }
@@ -4307,6 +4328,7 @@ export default Plugin.define({
     const pruneStaleLiveStates = (now: number) => {
       if (architectContextNudged.size > 500) architectContextNudged.clear()
       if (contextWatermarkNudged.size > 500) contextWatermarkNudged.clear()
+      if (planSelfCheckNudged.size > 500) planSelfCheckNudged.clear()
       for (const [childID, live] of liveStates.entries()) {
         if (live.status === "running") continue
         if (now - live.lastActivityAt < LIVE_STATE_RETENTION_MS) continue

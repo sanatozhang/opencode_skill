@@ -619,3 +619,102 @@ test("EFFORT_PRESETS: exploreVariant and tightened reviewStepBudget", () => {
   assert.equal(EFFORT_PRESETS.medium.reviewStepBudget, 6)
   assert.equal(EFFORT_PRESETS.high.reviewStepBudget, 9)
 })
+
+import {
+  buildCoderSelfReflectionNudge,
+  buildPlanSelfCheckNudge,
+  buildPostCoderReviewNudge,
+  shouldTriggerCoderSelfReflection,
+} from "../plugins/ab-mode/lib.ts"
+
+test("buildPlanSelfCheckNudge: bilingual output with anti-scope-creep constraints", () => {
+  const zh = buildPlanSelfCheckNudge("zh")
+  assert.ok(zh.includes("[ab-mode PLAN SELF-CHECK]"))
+  assert.ok(zh.includes("不扩大目标范围"))
+  assert.ok(zh.includes("不做无关重构"))
+  assert.ok(zh.includes("edit"))
+
+  const en = buildPlanSelfCheckNudge("en")
+  assert.ok(en.includes("[ab-mode PLAN SELF-CHECK]"))
+  assert.ok(en.includes("no scope creep"))
+  assert.ok(en.includes("unrelated refactors"))
+  assert.ok(en.includes("edit"))
+})
+
+test("buildPostCoderReviewNudge: bilingual output with anti-nitpick constraints", () => {
+  const zh = buildPostCoderReviewNudge("zh")
+  assert.ok(zh.includes("[ab-mode POST-CODER CHECK]"))
+  assert.ok(zh.includes("在当前目标范围内"))
+  assert.ok(zh.includes("不为纯风格吹毛求疵"))
+
+  const en = buildPostCoderReviewNudge("en")
+  assert.ok(en.includes("[ab-mode POST-CODER CHECK]"))
+  assert.ok(en.includes("within the current goal"))
+  assert.ok(en.includes("not style nitpicks"))
+})
+
+test("buildCoderSelfReflectionNudge: freshCoderReview toggles Stage B coder-review launch", () => {
+  for (const lang of ["zh", "en"] as const) {
+    const noBlind = buildCoderSelfReflectionNudge(lang, false)
+    assert.ok(!noBlind.includes("coder-review"))
+    assert.ok(noBlind.includes("[ab-mode SELF-REFLECTION]"))
+    assert.ok(!noBlind.includes("STAGE A SELF-REFLECTION"))
+
+    const blind = buildCoderSelfReflectionNudge(lang, true, "coder-review")
+    assert.ok(blind.includes("coder-review"))
+    assert.ok(blind.includes("[ab-mode STAGE A SELF-REFLECTION]"))
+  }
+  assert.ok(buildCoderSelfReflectionNudge("en", true, "custom-reviewer").includes("custom-reviewer"))
+  assert.ok(buildCoderSelfReflectionNudge("zh", true, "custom-reviewer").includes("custom-reviewer"))
+})
+
+test("shouldTriggerCoderSelfReflection: boundary matrix", () => {
+  const base = {
+    editedCount: 1,
+    lastEditSeq: 3,
+    lastVerifySeq: 4,
+    lastVerifyStatus: "passed" as const,
+    lastDiffSeq: 5,
+    stageBNudgedEditSeq: -1,
+    freshCoderReview: false,
+    freshReviewsThisRound: 0,
+    selfReflectionNudgesThisRound: 0,
+  }
+  // Happy path (default medium, freshCoderReview=false)
+  assert.equal(shouldTriggerCoderSelfReflection(base), true)
+
+  // Not edited / not verified / failed / unknown / not diffed / same edit generation nudged
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, editedCount: 0 }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, lastVerifySeq: 2 }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, lastVerifyStatus: "failed" }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, lastVerifyStatus: "unknown" }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, lastVerifyStatus: "none" }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, lastDiffSeq: 2 }), false)
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, stageBNudgedEditSeq: 3 }), false)
+
+  // freshCoderReview=false: once per round
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, selfReflectionNudgesThisRound: 1 }), false)
+  assert.equal(
+    shouldTriggerCoderSelfReflection({ ...base, lastEditSeq: 6, lastVerifySeq: 7, lastDiffSeq: 8 }),
+    true,
+  )
+
+  // freshCoderReview=true: triggers while freshReviewsThisRound=0 on a new edit generation
+  assert.equal(shouldTriggerCoderSelfReflection({ ...base, freshCoderReview: true }), true)
+  assert.equal(
+    shouldTriggerCoderSelfReflection({
+      ...base,
+      freshCoderReview: true,
+      lastEditSeq: 6,
+      lastVerifySeq: 7,
+      lastDiffSeq: 8,
+      stageBNudgedEditSeq: 3,
+    }),
+    true,
+  )
+  // Blind review already ran this round -> no more triggers
+  assert.equal(
+    shouldTriggerCoderSelfReflection({ ...base, freshCoderReview: true, freshReviewsThisRound: 1 }),
+    false,
+  )
+})

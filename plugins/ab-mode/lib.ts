@@ -1121,3 +1121,61 @@ export function formatDurationMs(ms: number): string {
   const rem = sec % 60
   return `${min}m${rem < 10 ? "0" : ""}${rem}s`
 }
+
+// ---------------------------------------------------------------------------
+// Self-reflection nudges (trailing tool-result hints, 0 KV-cache break)
+// ---------------------------------------------------------------------------
+
+export function buildPlanSelfCheckNudge(language: "zh" | "en"): string {
+  if (language === "en") {
+    return "[ab-mode PLAN SELF-CHECK] Plan written. Before presenting or delegating, pause and ask yourself: within the current goal (no scope creep or unrelated refactors), can this plan be done better (simpler/safer design, missed callers/edge cases/compat risks, or missing Allowed Files / verification commands)? If yes, refine the affected section with edit; otherwise proceed."
+  }
+  return "[ab-mode PLAN SELF-CHECK] 方案已写入。在展示给用户或派发 Coder 前，请停下来反问自己：在不扩大目标范围、不做无关重构的前提下，这个方案能否做得更好（更简洁稳妥的设计、遗漏的调用方/边界/兼容风险，或 Allowed Files / 验证命令漏项）？有明确改进请用 edit 精修对应小节；若已清晰无硬伤，直接继续。"
+}
+
+export function buildCoderSelfReflectionNudge(
+  language: "zh" | "en",
+  freshCoderReview: boolean,
+  coderReviewAgentID = "coder-review",
+): string {
+  if (freshCoderReview) {
+    if (language === "en") {
+      return `[ab-mode STAGE A SELF-REFLECTION] Verification and \`git diff\` both passed. Check your code against the plan: are there bugs, missed edge cases, or ways to do better within plan scope (no out-of-scope refactors)? Fix and re-verify anything meaningful; once ready, immediately launch ONE fresh zero-context \`${coderReviewAgentID}\` subagent for independent review.`
+    }
+    return `[ab-mode STAGE A SELF-REFLECTION] 验证与 \`git diff\` 均已通过。请你现在结合当前全部代码和执行计划，认真查找是否存在 bug、边界遗漏，以及在计划范围内能否做得更好（不做范围外重构）？如有可修复/可优化点，请先改完并复测；确认已做到最好之后，立即单开一个全新无上下文的 \`${coderReviewAgentID}\` subagent 对代码进行独立 review！`
+  }
+  if (language === "en") {
+    return "[ab-mode SELF-REFLECTION] Verification and `git diff` both passed. Before handing back, check against the plan and ask yourself: within plan scope, can this be done better (hidden bugs, missed edge/error paths, or a clearly cleaner/safer fix — no out-of-scope refactors)? Fix and re-verify anything meaningful; otherwise report back to Architect."
+  }
+  return "[ab-mode SELF-REFLECTION] 验证与 `git diff` 均已通过。交卷前请结合执行计划最后反问自己：在计划范围内能否做得更好？是否存在隐藏 bug、边界/错误路径遗漏或明显更干净稳妥的写法（不做范围外重构）？有值得改的请先修完并复测；确认已做到位再向 Architect 汇报。"
+}
+
+export function buildPostCoderReviewNudge(language: "zh" | "en"): string {
+  if (language === "en") {
+    return "[ab-mode POST-CODER CHECK] Coder finished this round. While reviewing the diff for correctness and plan fidelity, also ask yourself: within the current goal, can this change be done better (hidden bugs, missed edge cases/callers, or a clearly cleaner/safer approach)? Request another round only for real defects or clearly meaningful improvements — not style nitpicks."
+  }
+  return "[ab-mode POST-CODER CHECK] Coder 本轮已结束。验收 diff 时除了核对正确性与计划符合度，请顺带反问自己：在当前目标范围内，这份改动能否做得更好（有没有隐蔽 bug、漏掉的边界/调用方，或明显更简洁稳妥的写法）？仅对真实缺陷或明显有价值的改进发起下一轮，不为纯风格吹毛求疵。"
+}
+
+export function shouldTriggerCoderSelfReflection(input: {
+  editedCount: number
+  lastEditSeq: number
+  lastVerifySeq: number
+  lastVerifyStatus: VerifyOutcome | "none"
+  lastDiffSeq: number
+  stageBNudgedEditSeq: number
+  freshCoderReview: boolean
+  freshReviewsThisRound: number
+  selfReflectionNudgesThisRound: number
+}): boolean {
+  return (
+    input.editedCount > 0 &&
+    input.lastVerifySeq >= input.lastEditSeq &&
+    input.lastVerifyStatus === "passed" &&
+    input.lastDiffSeq >= input.lastEditSeq &&
+    input.stageBNudgedEditSeq !== input.lastEditSeq &&
+    (input.freshCoderReview
+      ? input.freshReviewsThisRound === 0
+      : input.selfReflectionNudgesThisRound === 0)
+  )
+}
