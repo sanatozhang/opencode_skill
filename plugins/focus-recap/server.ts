@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { execFile } from "node:child_process"
 import { Plugin } from "@opencode/plugin"
 import {
   FocusRecapRpc,
@@ -8,13 +9,17 @@ import {
   type FocusAnchorPayload,
   type FocusRecapConfigPayload,
   type FocusRecapSessionState,
+  type GitSafetyPayload,
   type RecapEntryPayload,
 } from "./rpc.js"
 import {
+  classifyGitSafety,
   classifyVerifyRun,
   cleanAnchorText,
+  computeIsDefaultBranch,
   decideAnchorUpdate,
   isVerifyShellCommand,
+  parseGitStatusPorcelainV2,
   parseModelRef,
   readSmallModelFromConfigs,
   strongerOutcome,
@@ -56,6 +61,10 @@ const MAX_RECENT_ACTIONS = 16
 const DRIFT_COOLDOWN_MS = 40_000
 const MAX_DRIFT_CHECKS_PER_TURN = 3
 const HELPER_TIMEOUT_MS = 18_000
+const GIT_STATUS_TTL_MS = 3_000
+const GIT_ERROR_TTL_MS = 10_000
+const GIT_DEFAULT_BRANCH_TTL_MS = 60_000
+const GIT_CMD_TIMEOUT_MS = 2_000
 
 const DEFAULT_CONFIG: FocusRecapConfigPayload = {
   enabled: true,
@@ -64,6 +73,7 @@ const DEFAULT_CONFIG: FocusRecapConfigPayload = {
   recapShowByDefault: true,
   focusEnabled: true,
   driftGuardEnabled: true,
+  gitGuardEnabled: true,
   autoSteerOnDrift: true,
   propagateToSubagents: true,
   driftCheckInterval: 8,
@@ -132,6 +142,10 @@ function loadConfig(): FocusRecapConfigPayload {
         typeof raw.driftGuardEnabled === "boolean"
           ? raw.driftGuardEnabled
           : DEFAULT_CONFIG.driftGuardEnabled,
+      gitGuardEnabled:
+        typeof raw.gitGuardEnabled === "boolean"
+          ? raw.gitGuardEnabled
+          : DEFAULT_CONFIG.gitGuardEnabled,
       autoSteerOnDrift:
         typeof raw.autoSteerOnDrift === "boolean"
           ? raw.autoSteerOnDrift
@@ -788,10 +802,178 @@ export default Plugin.define({
       childAnchorHash.clear()
     }
 
-    const buildSessionState = async (rootSessionID: string): Promise<FocusRecapSessionState> => {
-      const stored = await getStored(rootSessionID)
-      const turn = activeTurns.get(rootSessionID)
+    // Local git safety probing (zero LLM cost, no optional index locks, short-lived caches).
+    const gitStatusCache = new Map<
+      string,
+      { at: number; payload: GitSafetyPayload | null; ok: boolean }
+    >()
+    const gitDefaultBranchCache = new Map<string, { at: number; branch: string }>()
+    const gitProbeInFlight = new Map<string, Promise<GitSafetyPayload | null>>()
+    /** Bumped on invalidation so an older in-flight probe cannot overwrite a newer cached result. */
+    const gitProbeEpoch = new Map<string, number>()
+
+    const normalizeGitDir = (dir: string): string => {
+      try {
+        return path.resolve(dir)
+      } catch {
+        return dir
+      }
+    }
+
+    const runGit = (dir: string, args: string[], timeoutMs = GIT_CMD_TIMEOUT_MS): Promise<string | null> =>
+      new Promise((resolve) => {
+        try {
+          execFile(
+            "git",
+            args,
+            { cwd: dir, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+            (err, stdout) => {
+              if (err) resolve(null)
+              else resolve(typeof stdout === "string" ? stdout : String(stdout ?? ""))
+            },
+          )
+        } catch {
+          resolve(null)
+        }
+      })
+
+    const resolveGitDefaultBranch = async (dir: string): Promise<string> => {
+      const cached = gitDefaultBranchCache.get(dir)
+      if (cached && Date.now() - cached.at < GIT_DEFAULT_BRANCH_TTL_MS) return cached.branch
+      let branch = ""
+      const sym = await runGit(dir, [
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+      ])
+      if (sym) {
+        const ref = sym.trim()
+        if (ref) {
+          const slash = ref.indexOf("/")
+          branch = slash >= 0 && slash < ref.length - 1 ? ref.slice(slash + 1) : ref
+        }
+      }
+      if (!branch) {
+        if ((await runGit(dir, ["show-ref", "--verify", "--quiet", "refs/heads/main"])) !== null) {
+          branch = "main"
+        } else if (
+          (await runGit(dir, ["show-ref", "--verify", "--quiet", "refs/heads/master"])) !== null
+        ) {
+          branch = "master"
+        }
+      }
+      gitDefaultBranchCache.set(dir, { at: Date.now(), branch })
+      return branch
+    }
+
+    const probeGitSafety = async (
+      rawDir: string,
+      opts?: { force?: boolean },
+    ): Promise<GitSafetyPayload | null> => {
+      const dir = normalizeGitDir(rawDir)
+      if (!opts?.force) {
+        const cached = gitStatusCache.get(dir)
+        if (cached) {
+          const ttl = cached.ok ? GIT_STATUS_TTL_MS : GIT_ERROR_TTL_MS
+          if (Date.now() - cached.at < ttl) return cached.payload
+        }
+      }
+      const existing = gitProbeInFlight.get(dir)
+      if (existing && !opts?.force) return existing
+      if (existing) {
+        try {
+          await existing
+        } catch {
+          // Ignore; a forced probe starts fresh below.
+        }
+      }
+
+      const epoch = gitProbeEpoch.get(dir) ?? 0
+      const remember = (entry: { at: number; payload: GitSafetyPayload | null; ok: boolean }) => {
+        if ((gitProbeEpoch.get(dir) ?? 0) === epoch) gitStatusCache.set(dir, entry)
+      }
+      const task = (async (): Promise<GitSafetyPayload | null> => {
+        try {
+          const stdout = await runGit(dir, [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+          ])
+          if (stdout === null) {
+            remember({ at: Date.now(), payload: null, ok: false })
+            return null
+          }
+          const parsed = parseGitStatusPorcelainV2(stdout)
+          const defaultBranch = await resolveGitDefaultBranch(dir)
+          const isDefaultBranch = computeIsDefaultBranch(parsed.branch, defaultBranch)
+          let unmergedCount = 0
+          if (!isDefaultBranch && defaultBranch && !parsed.isInitial) {
+            const bases = [
+              `refs/heads/${defaultBranch}`,
+              `refs/remotes/origin/${defaultBranch}`,
+            ]
+            for (const base of bases) {
+              const out = await runGit(dir, ["rev-list", "--count", `${base}..HEAD`])
+              if (out !== null) {
+                const n = Number.parseInt(out.trim(), 10)
+                unmergedCount = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+                break
+              }
+            }
+          }
+          const payload: GitSafetyPayload = {
+            branch: parsed.branch,
+            defaultBranch,
+            isDefaultBranch,
+            dirtyCount: parsed.dirtyCount,
+            aheadCount: parsed.aheadCount,
+            hasUpstream: parsed.hasUpstream,
+            unmergedCount,
+            level: classifyGitSafety({
+              branch: parsed.branch,
+              isDefaultBranch,
+              dirtyCount: parsed.dirtyCount,
+              aheadCount: parsed.aheadCount,
+              hasUpstream: parsed.hasUpstream,
+              unmergedCount,
+            }),
+          }
+          remember({ at: Date.now(), payload, ok: true })
+          return payload
+        } catch {
+          remember({ at: Date.now(), payload: null, ok: false })
+          return null
+        }
+      })()
+      gitProbeInFlight.set(dir, task)
+      try {
+        return await task
+      } finally {
+        if (gitProbeInFlight.get(dir) === task) gitProbeInFlight.delete(dir)
+      }
+    }
+
+    const invalidateGitCache = (rawDir: string): void => {
+      const dir = normalizeGitDir(rawDir)
+      gitProbeEpoch.set(dir, (gitProbeEpoch.get(dir) ?? 0) + 1)
+      gitStatusCache.delete(dir)
+      gitProbeInFlight.delete(dir)
+    }
+
+    const buildSessionState = async (
+      rootSessionID: string,
+      gitForce = false,
+    ): Promise<FocusRecapSessionState> => {
       const meta = sessionMetaCache.get(rootSessionID)
+      const [stored, git] = await Promise.all([
+        getStored(rootSessionID),
+        config.enabled && config.gitGuardEnabled
+          ? probeGitSafety(meta?.directory || localDir, { force: gitForce }).catch(() => null)
+          : Promise.resolve(null),
+      ])
+      const turn = activeTurns.get(rootSessionID)
       return {
         rootSessionID,
         running: runningRoots.has(rootSessionID),
@@ -803,6 +985,7 @@ export default Plugin.define({
         latestRecap: stored.history[0] ?? null,
         historyCount: stored.history.length,
         drift: turn?.drift ?? createEmptyDrift(),
+        git,
         updatedAt: Date.now(),
       }
     }
@@ -1486,7 +1669,7 @@ export default Plugin.define({
         const meta = await resolveSessionMeta(sessionID)
         const rootID = meta.rootSessionID
         await generateRecapForRoot(rootID, "succeeded", true)
-        const state = await buildSessionState(rootID)
+        const state = await buildSessionState(rootID, true)
         return { state }
       },
       updateConfig: async (input) => {
@@ -1497,6 +1680,7 @@ export default Plugin.define({
           recapShowByDefault: input.recapShowByDefault ?? config.recapShowByDefault,
           focusEnabled: input.focusEnabled ?? config.focusEnabled,
           driftGuardEnabled: input.driftGuardEnabled ?? config.driftGuardEnabled,
+          gitGuardEnabled: input.gitGuardEnabled ?? config.gitGuardEnabled,
           autoSteerOnDrift: input.autoSteerOnDrift ?? config.autoSteerOnDrift,
           propagateToSubagents: input.propagateToSubagents ?? config.propagateToSubagents,
           driftCheckInterval:
@@ -1788,6 +1972,12 @@ export default Plugin.define({
       for (const [sid, turn] of activeTurns) {
         if (!runningRoots.has(sid) && now - turn.startedAt > TURN_STALE_MS) activeTurns.delete(sid)
       }
+      for (const [dir, entry] of gitStatusCache) {
+        if (now - entry.at > 10 * 60 * 1000) gitStatusCache.delete(dir)
+      }
+      for (const [dir, entry] of gitDefaultBranchCache) {
+        if (now - entry.at > 10 * 60 * 1000) gitDefaultBranchCache.delete(dir)
+      }
       pruneMap(sessionMetaCache)
       pruneMap(activeTurns)
       pruneMap(syncedAnchorHashBySession)
@@ -1842,6 +2032,9 @@ export default Plugin.define({
             ) {
               const meta = await resolveSessionMeta(sid)
               if (!isOwnedByThisLocation(meta)) continue
+              // Invalidate before the child-session branch so a subagent finishing a commit/push
+              // (e.g. ab-mode coder) refreshes the parent's Git safety badge immediately.
+              invalidateGitCache(meta.directory || localDir)
               if (meta.parentID) {
                 const children = runningChildrenByRoot.get(meta.rootSessionID)
                 if (children?.delete(sid)) {

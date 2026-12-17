@@ -42,6 +42,7 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - **项目相关问题与排查**：在 `ab-mode`（`Architect` / `Investigator`）中分析项目架构、代码原理或独立排查问题时，默认保存至项目内 `.opencode/docs/issues/<YYYY-MM-DD>-<slug>.md`
   - **A/B 运行时方案**：`Architect` 执行计划与 `Investigator` 根因修复方案默认保存至 `.opencode/docs/plans/<YYYY-MM-DD>-<slug>.md`（或 `<YYYY-MM-DD>-fix-<slug>.md`），同时兼容历史 `~/.opencode/plan/` 与 `.opencode/plans/`
   - **Review Code 后的方案补充**：Code Review 通过（或达到轮数上限暂停）时，自动用 `edit` 将 `## Post-Review Supplement & Final Outcome`（Review 结论与迭代修复项、原方案与最终实现差异、实际改动文件与客观验证证据）**直接追加到原方案文档末尾**，一份文档沉淀完整生命周期；并在 `Objective Coder Audit` 中附带提醒
+  - **PASS 收尾 Git 闭环**：Model A 没有 git 写权限。Phase 3 PASS 时先用 `edit` 补方案文档；若仍有未提交 / 未推送 / 未合流改动且剩余轮数 > 0，再派 `coder` 完成 Git 收尾（个人项目 commit + push 并 merge 回默认分支；公司项目 push 并建 PR）；若轮数已耗尽则不再触发被拒派发，直接附 `git status -sb` 并提示用户回复「继续」或切 Build 收尾。最终回复末尾附 1 行核实过的 Git 状态
 - **极简命令面（3 个命令）**
   - `/ab [flags] <任务>`：进入 A/B 协作（支持 `--low`/`--fast`/`--medium`/`--high` 验证强度、`--debug`/`-d` 进入崩溃/Bug 根因排查 `Investigator`、`--plan` 强制进入 `Architect`、`--new`/`-n` 新 Tab、`--rounds=1..20`、`--auto`/`--first-only`/`--confirm`、`--plan-review=auto|always|off`、`--save-docs`/`--no-save-docs`、`--model-c=...`、`--model-a=...`、`--model-b=...`），也支持自然语言自动识别角色触发
   - `/ab-config`：两级交互式 TUI 菜单（全程 0 token）
@@ -68,6 +69,11 @@ OpenCode V2 全局插件集合，目前包含两个协同工作的插件：
   - 每隔若干步工具调用（默认 8 步）后台异步比对工具轨迹/改动文件与主题锚点
   - 贴合主题时完全静音；仅在判定偏离时亮黄/红灯，并将纠偏提示附在**偏离的那个会话（或主会话）**下一条工具结果末尾（零 KV Cache 失效），不会误投给并行的其他 Coder
   - 每个执行片段独立计数：子代理结果唤醒主会话后会开启新的追踪片段，偏离检查次数上限不会在 A/B 长流程中被提前耗尽
+- **Git 安全指示灯（零 token、本地探测）**
+  - 自动检测当前会话目录的 Git 状态（当前分支、是否默认分支、未提交改动数、未推送 commit 数、非默认分支未合流回默认分支的 commit 数），在展开 Recap 卡片、折叠条（空闲且非绿时）与历史侧边栏展示绿/黄/红分级提示
+  - 纯本地执行 `git --no-optional-locks status --porcelain=v2 --branch`（2s 超时、3s 成功缓存、10s 失败缓存、60s 默认分支缓存与 in-flight 去重）；非 Git 目录静默隐藏，不触发锁竞态，也不因壁钟字段导致 TUI 抖动
+  - 多 worktree 兼容：优先按会话自身 `directory` 探测；主/子会话空闲或 `/recap now` 时强制刷新，子代理完成 `commit/push` 后父会话立即更新
+  - 可在 `/focus` 控制中心开关 `gitGuardEnabled`（默认开启）
 - **多工作区严格隔离**
   - 每个插件实例仅处理所属 `location.directory` 下的会话，消除多 Tab / 多项目并开时的重复调用与状态竞态
 - **命令面（2 个零 token 命令）**
@@ -137,6 +143,7 @@ cp focus-recap.example.json ~/.config/opencode/focus-recap.json
 | `recapShowByDefault` | `true` | 默认展开底部 Recap 卡片 |
 | `focusEnabled` | `true` | 主题锚点注入（`focus-anchor`）开关 |
 | `driftGuardEnabled` | `true` | 执行中偏离守卫开关 |
+| `gitGuardEnabled` | `true` | Git 安全指示灯开关（当前分支 / 未提交 / 未推送 / 未合流分级提示） |
 | `autoSteerOnDrift` | `true` | 判定偏离时自动注入 KV-Cache 安全纠偏提醒 |
 | `propagateToSubagents` | `true` | 自动约束 `ab-mode` 与所有子代理 |
 | `driftCheckInterval` | `8` | 触发后台偏离检查的工具步数间隔 |

@@ -4,7 +4,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  classifyGitSafety,
+  computeIsDefaultBranch,
   decideAnchorUpdate,
+  formatGitSafetyBadge,
+  parseGitStatusPorcelainV2,
   readSmallModelFromConfigs,
   strongerOutcome,
   type AnchorLike,
@@ -73,4 +77,273 @@ test("focus-recap classifyVerifyRun: masked pipes are not blind passes", () => {
 test("cleanAnchorText strips markdown emphasis and plan labels", () => {
   assert.equal(cleanAnchorText("**Execution Plan:** fix the   login flow"), "fix the login flow")
   assert.equal(cleanAnchorText("修复方案：__只改__ auth 模块"), "只改 auth 模块")
+})
+
+test("parseGitStatusPorcelainV2: clean tracked branch with upstream", () => {
+  const out = [
+    "# branch.oid 0123456789abcdef",
+    "# branch.head main",
+    "# branch.upstream origin/main",
+    "# branch.ab +0 -0",
+  ].join("\n")
+  assert.deepEqual(parseGitStatusPorcelainV2(out), {
+    branch: "main",
+    hasUpstream: true,
+    aheadCount: 0,
+    dirtyCount: 0,
+    isInitial: false,
+  })
+})
+
+test("parseGitStatusPorcelainV2: counts staged/unstaged/renamed/unmerged/untracked, ignores ignored", () => {
+  const out = [
+    "# branch.oid abc123",
+    "# branch.head feat/x",
+    "# branch.upstream origin/feat/x",
+    "# branch.ab +2 -1",
+    "1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb src/a.ts",
+    "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/b.ts",
+    "2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 src/new.ts\tsrc/old.ts",
+    "u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc ddddddd conflict.ts",
+    "? untracked.txt",
+    "! ignored.log",
+  ].join("\n")
+  assert.deepEqual(parseGitStatusPorcelainV2(out), {
+    branch: "feat/x",
+    hasUpstream: true,
+    aheadCount: 2,
+    dirtyCount: 5,
+    isInitial: false,
+  })
+})
+
+test("parseGitStatusPorcelainV2: no upstream and upstream-gone (no branch.ab)", () => {
+  const noUpstream = parseGitStatusPorcelainV2(
+    ["# branch.oid abc", "# branch.head feat/no-up"].join("\n"),
+  )
+  assert.deepEqual(noUpstream, {
+    branch: "feat/no-up",
+    hasUpstream: false,
+    aheadCount: 0,
+    dirtyCount: 0,
+    isInitial: false,
+  })
+  const gone = parseGitStatusPorcelainV2(
+    ["# branch.oid abc", "# branch.head feat/gone", "# branch.upstream origin/feat/gone"].join(
+      "\n",
+    ),
+  )
+  assert.equal(gone.hasUpstream, false)
+  assert.equal(gone.aheadCount, 0)
+  assert.equal(gone.branch, "feat/gone")
+})
+
+test("parseGitStatusPorcelainV2: detached HEAD and unborn initial branch", () => {
+  const detached = parseGitStatusPorcelainV2(
+    ["# branch.oid deadbeef", "# branch.head (detached)"].join("\n"),
+  )
+  assert.equal(detached.branch, "(detached)")
+  assert.equal(detached.isInitial, false)
+  assert.equal(detached.hasUpstream, false)
+
+  const initial = parseGitStatusPorcelainV2(
+    ["# branch.oid (initial)", "# branch.head main", "? first.txt"].join("\n"),
+  )
+  assert.deepEqual(initial, {
+    branch: "main",
+    hasUpstream: false,
+    aheadCount: 0,
+    dirtyCount: 1,
+    isInitial: true,
+  })
+})
+
+test("computeIsDefaultBranch: detached, unknown default and named default", () => {
+  assert.equal(computeIsDefaultBranch("main", "main"), true)
+  assert.equal(computeIsDefaultBranch("master", "master"), true)
+  assert.equal(computeIsDefaultBranch("feat/x", "main"), false)
+  assert.equal(computeIsDefaultBranch("(detached)", "main"), false)
+  assert.equal(computeIsDefaultBranch("(detached)", ""), false)
+  assert.equal(computeIsDefaultBranch("develop", ""), true)
+  assert.equal(computeIsDefaultBranch("main", ""), true)
+})
+
+test("classifyGitSafety: dirty is always alert", () => {
+  const base = {
+    branch: "main",
+    isDefaultBranch: true,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: true,
+    unmergedCount: 0,
+  }
+  assert.equal(classifyGitSafety({ ...base, dirtyCount: 2 }), "alert")
+  assert.equal(
+    classifyGitSafety({
+      branch: "feat/x",
+      isDefaultBranch: false,
+      dirtyCount: 1,
+      aheadCount: 0,
+      hasUpstream: false,
+      unmergedCount: 2,
+    }),
+    "alert",
+  )
+})
+
+test("classifyGitSafety: warn for unpushed/no-upstream/unmerged/detached clean states", () => {
+  const base = {
+    branch: "main",
+    isDefaultBranch: true,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: true,
+    unmergedCount: 0,
+  }
+  assert.equal(classifyGitSafety({ ...base, aheadCount: 3 }), "warn")
+  assert.equal(
+    classifyGitSafety({
+      ...base,
+      branch: "feat/x",
+      isDefaultBranch: false,
+      hasUpstream: true,
+      unmergedCount: 2,
+    }),
+    "warn",
+  )
+  assert.equal(
+    classifyGitSafety({
+      ...base,
+      branch: "feat/x",
+      isDefaultBranch: false,
+      hasUpstream: false,
+      unmergedCount: 0,
+    }),
+    "warn",
+  )
+  assert.equal(
+    classifyGitSafety({
+      ...base,
+      branch: "(detached)",
+      isDefaultBranch: false,
+      hasUpstream: false,
+    }),
+    "warn",
+  )
+})
+
+test("classifyGitSafety: clean for synced default, local-only default, synced feature and clean unborn", () => {
+  const base = {
+    branch: "main",
+    isDefaultBranch: true,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: true,
+    unmergedCount: 0,
+  }
+  assert.equal(classifyGitSafety(base), "clean")
+  assert.equal(classifyGitSafety({ ...base, hasUpstream: false }), "clean")
+  assert.equal(
+    classifyGitSafety({
+      ...base,
+      branch: "develop",
+      isDefaultBranch: true,
+      hasUpstream: false,
+    }),
+    "clean",
+  )
+  assert.equal(
+    classifyGitSafety({
+      ...base,
+      branch: "feat/merged",
+      isDefaultBranch: false,
+      hasUpstream: true,
+      unmergedCount: 0,
+    }),
+    "clean",
+  )
+  assert.equal(
+    classifyGitSafety({ ...base, branch: "main", hasUpstream: false, dirtyCount: 0 }),
+    "clean",
+  )
+})
+
+test("formatGitSafetyBadge: zh/en full and compact include key counts", () => {
+  const dirtyFeature = {
+    branch: "feat/x",
+    defaultBranch: "main",
+    isDefaultBranch: false,
+    dirtyCount: 2,
+    aheadCount: 1,
+    hasUpstream: true,
+    unmergedCount: 3,
+    level: "alert" as const,
+  }
+  const zh = formatGitSafetyBadge(dirtyFeature, "zh")
+  assert.match(zh, /feat\/x/)
+  assert.match(zh, /→ main/)
+  assert.match(zh, /未提交 2/)
+  assert.match(zh, /未推送 1/)
+  assert.match(zh, /未合流 3/)
+
+  const en = formatGitSafetyBadge(dirtyFeature, "en")
+  assert.match(en, /feat\/x/)
+  assert.match(en, /→ main/)
+  assert.match(en, /dirty 2/)
+  assert.match(en, /unpushed 1/)
+  assert.match(en, /unmerged 3/)
+
+  const zhCompact = formatGitSafetyBadge(dirtyFeature, "zh", true)
+  assert.match(zhCompact, /脏 2/)
+  assert.match(zhCompact, /未推 1/)
+  assert.match(zhCompact, /未合流 3/)
+  assert.ok(!zhCompact.includes("未提交"))
+  assert.ok(zhCompact.length < zh.length)
+
+  const enCompact = formatGitSafetyBadge(dirtyFeature, "en", true)
+  assert.match(enCompact, /dirty 2/)
+  assert.match(enCompact, /ahead 1/)
+  assert.match(enCompact, /unmerged 3/)
+  assert.ok(enCompact.length < en.length)
+})
+
+test("formatGitSafetyBadge: no-upstream, clean default, detached", () => {
+  const localFeature = {
+    branch: "feat/local",
+    defaultBranch: "main",
+    isDefaultBranch: false,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: false,
+    unmergedCount: 0,
+    level: "warn" as const,
+  }
+  assert.match(formatGitSafetyBadge(localFeature, "zh"), /无上游/)
+  assert.match(formatGitSafetyBadge(localFeature, "en", true), /no upstream/)
+
+  const cleanMain = {
+    branch: "main",
+    defaultBranch: "main",
+    isDefaultBranch: true,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: true,
+    unmergedCount: 0,
+    level: "clean" as const,
+  }
+  assert.match(formatGitSafetyBadge(cleanMain, "zh"), /^✓/)
+  assert.match(formatGitSafetyBadge(cleanMain, "zh"), /\(默认\)/)
+  assert.match(formatGitSafetyBadge(cleanMain, "en"), /\(default\)/)
+
+  const detached = {
+    branch: "(detached)",
+    defaultBranch: "main",
+    isDefaultBranch: false,
+    dirtyCount: 0,
+    aheadCount: 0,
+    hasUpstream: false,
+    unmergedCount: 0,
+    level: "warn" as const,
+  }
+  assert.match(formatGitSafetyBadge(detached, "en"), /\(detached\)/)
 })

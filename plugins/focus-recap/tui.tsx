@@ -7,6 +7,7 @@ import {
   type FocusRecapSessionState,
   type RecapEntryPayload,
 } from "./rpc.js"
+import { formatGitSafetyBadge } from "./lib.js"
 
 /**
  * Focus & Recap Plugin for OpenCode V2 (TUI part)
@@ -91,6 +92,12 @@ function driftBadge(
   if (status === "warning") return { label: "⚠ 注意偏离", color: "#F59E0B" }
   if (status === "aligned") return { label: "✓ 贴合主题", color: "#22C55E" }
   return { label: "● 守卫中", color: "#94A3B8" }
+}
+
+function gitLevelColor(level: "clean" | "warn" | "alert"): string {
+  if (level === "alert") return "#EF4444"
+  if (level === "warn") return "#F59E0B"
+  return "#22C55E"
 }
 
 function recapMetaLine(r: RecapEntryPayload, lang: Lang): string {
@@ -416,6 +423,18 @@ export default Plugin.define({
               description: tr(
                 `每 ${cfg.driftCheckInterval} 步工具调用后台异步检查一次是否跑偏`,
                 `Checks alignment asynchronously every ${cfg.driftCheckInterval} tool steps`,
+              ),
+              category: tr("全局设置", "Global Settings"),
+            },
+            {
+              title: tr(
+                `Git 安全指示灯: ${cfg.gitGuardEnabled ? "已开启 ✓" : "已关闭"}`,
+                `Git Safety Indicator: ${cfg.gitGuardEnabled ? "ON ✓" : "OFF"}`,
+              ),
+              value: "toggle:gitGuardEnabled",
+              description: tr(
+                "显示当前分支 / 未提交 / 未推送 / 未合流状态",
+                "Show branch, dirty, unpushed & unmerged status",
               ),
               category: tr("全局设置", "Global Settings"),
             },
@@ -836,6 +855,7 @@ export default Plugin.define({
         const isEnabled = createMemo(() => cfg()?.enabled !== false)
         const recapEnabled = createMemo(() => isEnabled() && cfg()?.recapEnabled !== false)
         const focusEnabled = createMemo(() => isEnabled() && cfg()?.focusEnabled !== false)
+        const gitGuardEnabled = createMemo(() => isEnabled() && cfg()?.gitGuardEnabled !== false)
 
         const showFullRecap = createMemo(() => {
           const s = st()
@@ -858,6 +878,8 @@ export default Plugin.define({
           }
           if (collapsed() && recapEnabled() && s.latestRecap) return true
           if (focusEnabled() && s.anchor?.locked) return true
+          // Git safety light stays visible when idle even without a recap or anchor.
+          if (gitGuardEnabled() && s.git && s.git.level !== "clean") return true
           return false
         })
 
@@ -959,6 +981,13 @@ export default Plugin.define({
                         </text>
                       )}
                     </Show>
+                    <Show when={gitGuardEnabled() && s().git}>
+                      {(gitAccessor) => (
+                        <text fg={gitLevelColor(gitAccessor().level)}>
+                          {`  ${formatGitSafetyBadge(gitAccessor(), curLang(), false)}`}
+                        </text>
+                      )}
+                    </Show>
                   </box>
                 )
               }}
@@ -969,12 +998,22 @@ export default Plugin.define({
                 const s = () => stateAccessor()
                 const curLang = () => lang()
                 const badge = () => driftBadge(s().drift.status, curLang())
+                const gitCompact = () =>
+                  gitGuardEnabled() && s().git
+                    ? formatGitSafetyBadge(s().git!, curLang(), true)
+                    : ""
+                const gitWarnCompact = () =>
+                  gitGuardEnabled() && s().git && s().git.level !== "clean"
+                    ? formatGitSafetyBadge(s().git!, curLang(), true)
+                    : ""
                 const stripColor = () =>
                   s().drift.status === "off-track"
                     ? "#EF4444"
                     : s().drift.status === "warning"
                       ? "#F59E0B"
-                      : context.theme.text.muted
+                      : !s().running && gitGuardEnabled() && s().git && s().git.level !== "clean"
+                        ? gitLevelColor(s().git!.level)
+                        : context.theme.text.muted
 
                 const activeSubagentsLine = () => {
                   const isEn = curLang() === "en"
@@ -1000,6 +1039,36 @@ export default Plugin.define({
                   return bits.length ? ` · ${bits.join(" · ")}` : ""
                 }
 
+                const leftBaseText = () =>
+                  s().running
+                    ? s().anchor
+                      ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
+                          s().anchor!,
+                          curLang(),
+                        )}]: ${truncateCols(s().anchor!.topic, 64)}${liveTelemetry()}`
+                      : `${curLang() === "en" ? "🎯 Drift Guard active" : "🎯 执行守卫运行中"}${liveTelemetry()}`
+                    : (s().activeSubagents ?? 0) > 0
+                      ? activeSubagentsLine()
+                      : s().latestRecap && collapsed()
+                        ? `◆ Recap (${curLang() === "en" ? "collapsed" : "已折叠"}): ${truncateCols(
+                            s().latestRecap!.summary,
+                            64,
+                          )}`
+                        : s().anchor
+                          ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
+                              s().anchor!,
+                              curLang(),
+                            )}]: ${truncateCols(s().anchor!.topic, 68)}`
+                          : ""
+
+                const leftText = () => {
+                  const base = leftBaseText()
+                  const gitWarn = gitWarnCompact()
+                  if (!gitWarn) return base
+                  if (!base) return gitCompact() || gitWarn
+                  return `${base} · ${gitWarn}`
+                }
+
                 return (
                   <box
                     flexDirection="row"
@@ -1008,34 +1077,14 @@ export default Plugin.define({
                     paddingRight={1}
                     marginBottom={1}
                   >
-                    <text fg={stripColor()}>
-                      {s().running
-                        ? s().anchor
-                          ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
-                              s().anchor!,
-                              curLang(),
-                            )}]: ${truncateCols(s().anchor!.topic, 64)}${liveTelemetry()}`
-                          : `${curLang() === "en" ? "🎯 Drift Guard active" : "🎯 执行守卫运行中"}${liveTelemetry()}`
-                        : (s().activeSubagents ?? 0) > 0
-                          ? activeSubagentsLine()
-                          : s().latestRecap && collapsed()
-                            ? `◆ Recap (${curLang() === "en" ? "collapsed" : "已折叠"}): ${truncateCols(
-                                s().latestRecap!.summary,
-                                64,
-                              )}`
-                            : s().anchor
-                              ? `🎯 ${curLang() === "en" ? "Focus" : "主题"}[${anchorSourceTag(
-                                  s().anchor!,
-                                  curLang(),
-                                )}]: ${truncateCols(s().anchor!.topic, 68)}`
-                              : ""}
-                    </text>
+                    <text fg={stripColor()}>{leftText()}</text>
                     <text fg={badge().color}>
                       {s().running
                         ? s().drift.reason
                           ? `${badge().label}: ${truncateCols(s().drift.reason, 30)}`
                           : `${badge().label}  [/focus]`
-                        : collapsed() || (s().activeSubagents ?? 0) > 0
+                        : (collapsed() && Boolean(s().latestRecap)) ||
+                            (s().activeSubagents ?? 0) > 0
                           ? curLang() === "en"
                             ? `[/recap expand]`
                             : `[/recap 展开]`
@@ -1162,6 +1211,14 @@ function RecapHistoryPanel(props: {
           {isEn() ? "[r] Refresh  [f] Focus Menu  [q] Close" : "[r] 刷新总结  [f] 管理主题  [q] 关闭"}
         </text>
       </box>
+
+      <Show when={state()?.git}>
+        {(gitAccessor) => (
+          <text fg={gitLevelColor(gitAccessor().level)}>
+            {formatGitSafetyBadge(gitAccessor(), props.lang(), false)}
+          </text>
+        )}
+      </Show>
 
       <box flexDirection="column" border borderStyle="rounded" paddingLeft={1} paddingRight={1}>
         <text fg="#A78BFA">

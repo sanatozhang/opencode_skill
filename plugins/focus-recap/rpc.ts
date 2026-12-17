@@ -33,6 +33,17 @@ export interface DriftStatePayload {
   stepCount: number
 }
 
+export interface GitSafetyPayload {
+  branch: string
+  defaultBranch: string
+  isDefaultBranch: boolean
+  dirtyCount: number
+  aheadCount: number
+  hasUpstream: boolean
+  unmergedCount: number
+  level: "clean" | "warn" | "alert"
+}
+
 export interface FocusRecapSessionState {
   rootSessionID: string
   running: boolean
@@ -44,6 +55,7 @@ export interface FocusRecapSessionState {
   latestRecap: RecapEntryPayload | null
   historyCount: number
   drift: DriftStatePayload
+  git: GitSafetyPayload | null
   updatedAt: number
 }
 
@@ -54,6 +66,7 @@ export interface FocusRecapConfigPayload {
   recapShowByDefault: boolean
   focusEnabled: boolean
   driftGuardEnabled: boolean
+  gitGuardEnabled: boolean
   autoSteerOnDrift: boolean
   propagateToSubagents: boolean
   driftCheckInterval: number
@@ -123,6 +136,31 @@ const DriftStateSchema = {
   additionalProperties: false,
 } as const
 
+const GitSafetySchema = {
+  type: "object",
+  properties: {
+    branch: { type: "string" },
+    defaultBranch: { type: "string" },
+    isDefaultBranch: { type: "boolean" },
+    dirtyCount: { type: "number" },
+    aheadCount: { type: "number" },
+    hasUpstream: { type: "boolean" },
+    unmergedCount: { type: "number" },
+    level: { type: "string", enum: ["clean", "warn", "alert"] },
+  },
+  required: [
+    "branch",
+    "defaultBranch",
+    "isDefaultBranch",
+    "dirtyCount",
+    "aheadCount",
+    "hasUpstream",
+    "unmergedCount",
+    "level",
+  ],
+  additionalProperties: false,
+} as const
+
 const SessionStateSchema = {
   type: "object",
   properties: {
@@ -136,6 +174,7 @@ const SessionStateSchema = {
     latestRecap: { anyOf: [{ type: "null" }, RecapEntrySchema] },
     historyCount: { type: "number" },
     drift: DriftStateSchema,
+    git: { anyOf: [{ type: "null" }, GitSafetySchema] },
     updatedAt: { type: "number" },
   },
   required: [
@@ -148,6 +187,7 @@ const SessionStateSchema = {
     "latestRecap",
     "historyCount",
     "drift",
+    "git",
     "updatedAt",
   ],
   additionalProperties: false,
@@ -162,6 +202,7 @@ const ConfigSchema = {
     recapShowByDefault: { type: "boolean" },
     focusEnabled: { type: "boolean" },
     driftGuardEnabled: { type: "boolean" },
+    gitGuardEnabled: { type: "boolean" },
     autoSteerOnDrift: { type: "boolean" },
     propagateToSubagents: { type: "boolean" },
     driftCheckInterval: { type: "number" },
@@ -174,6 +215,7 @@ const ConfigSchema = {
     "recapShowByDefault",
     "focusEnabled",
     "driftGuardEnabled",
+    "gitGuardEnabled",
     "autoSteerOnDrift",
     "propagateToSubagents",
     "driftCheckInterval",
@@ -312,6 +354,7 @@ export const FocusRecapRpc = Rpc.define({
           recapShowByDefault: { type: "boolean" },
           focusEnabled: { type: "boolean" },
           driftGuardEnabled: { type: "boolean" },
+          gitGuardEnabled: { type: "boolean" },
           autoSteerOnDrift: { type: "boolean" },
           propagateToSubagents: { type: "boolean" },
           driftCheckInterval: { type: "number" },

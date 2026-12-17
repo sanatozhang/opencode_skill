@@ -162,3 +162,137 @@ export function cleanAnchorText(text: string): string {
     .replace(/\s+/g, " ")
     .trim()
 }
+
+// ---------------------------------------------------------------------------
+// Git safety indicator helpers (pure, side-effect-free)
+// ---------------------------------------------------------------------------
+
+export type GitSafetyLevel = "clean" | "warn" | "alert"
+
+export interface ParsedGitStatus {
+  branch: string
+  hasUpstream: boolean
+  aheadCount: number
+  dirtyCount: number
+  isInitial: boolean
+}
+
+/**
+ * Parse `git --no-optional-locks status --porcelain=v2 --branch` output.
+ *
+ * - `hasUpstream` is true only when BOTH `# branch.upstream` and `# branch.ab` are present: an
+ *   upstream-gone branch prints `# branch.upstream` without `# branch.ab`, so it counts as no upstream.
+ * - `dirtyCount` counts staged (`1 `), renamed/copied (`2 `), unmerged (`u `) and untracked (`? `) entries.
+ */
+export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
+  let branch = ""
+  let oid = ""
+  let sawUpstreamRef = false
+  let sawBranchAb = false
+  let aheadCount = 0
+  let dirtyCount = 0
+  for (const rawLine of (stdout ?? "").split(/\r?\n/)) {
+    if (!rawLine) continue
+    if (rawLine.startsWith("# branch.oid ")) {
+      oid = rawLine.slice("# branch.oid ".length).trim()
+      continue
+    }
+    if (rawLine.startsWith("# branch.head ")) {
+      branch = rawLine.slice("# branch.head ".length).trim()
+      continue
+    }
+    if (rawLine.startsWith("# branch.upstream ")) {
+      sawUpstreamRef = rawLine.slice("# branch.upstream ".length).trim().length > 0
+      continue
+    }
+    if (rawLine.startsWith("# branch.ab ")) {
+      sawBranchAb = true
+      const m = rawLine.match(/^# branch\.ab \+(\d+) -(\d+)/)
+      if (m) aheadCount = Math.max(0, Number.parseInt(m[1], 10) || 0)
+      continue
+    }
+    if (
+      rawLine.startsWith("1 ") ||
+      rawLine.startsWith("2 ") ||
+      rawLine.startsWith("u ") ||
+      rawLine.startsWith("? ")
+    ) {
+      dirtyCount += 1
+    }
+  }
+  return {
+    branch,
+    hasUpstream: sawUpstreamRef && sawBranchAb,
+    aheadCount,
+    dirtyCount,
+    isInitial: oid === "(initial)",
+  }
+}
+
+/** Detached HEAD is never the default branch; an unknown default branch (`""`) treats any named branch as default. */
+export function computeIsDefaultBranch(branch: string, defaultBranch: string): boolean {
+  if (branch === "(detached)") return false
+  if (defaultBranch === "") return true
+  return branch === defaultBranch
+}
+
+export function classifyGitSafety(input: {
+  branch: string
+  isDefaultBranch: boolean
+  dirtyCount: number
+  aheadCount: number
+  hasUpstream: boolean
+  unmergedCount: number
+}): GitSafetyLevel {
+  if (input.dirtyCount > 0) return "alert"
+  if (
+    input.branch === "(detached)" ||
+    input.aheadCount > 0 ||
+    (!input.hasUpstream && !input.isDefaultBranch) ||
+    (!input.isDefaultBranch && input.unmergedCount > 0)
+  ) {
+    return "warn"
+  }
+  return "clean"
+}
+
+export function formatGitSafetyBadge(
+  git: {
+    branch: string
+    defaultBranch: string
+    isDefaultBranch: boolean
+    dirtyCount: number
+    aheadCount: number
+    hasUpstream: boolean
+    unmergedCount: number
+    level: GitSafetyLevel
+  },
+  lang: "zh" | "en",
+  compact = false,
+): string {
+  const en = lang === "en"
+  const glyph = git.level === "clean" ? "✓" : git.level === "alert" ? "✗" : "⚠"
+  const branchLabel =
+    git.branch === "(detached)"
+      ? "(detached)"
+      : git.isDefaultBranch
+        ? `${git.branch}${en ? " (default)" : " (默认)"}`
+        : git.defaultBranch
+          ? `${git.branch} → ${git.defaultBranch}`
+          : git.branch
+  const parts: string[] = [`${glyph} Git: ${branchLabel}`]
+  if (compact) {
+    parts.push(en ? `dirty ${git.dirtyCount}` : `脏 ${git.dirtyCount}`)
+    parts.push(en ? `ahead ${git.aheadCount}` : `未推 ${git.aheadCount}`)
+  } else {
+    parts.push(en ? `dirty ${git.dirtyCount}` : `未提交 ${git.dirtyCount}`)
+    parts.push(en ? `unpushed ${git.aheadCount}` : `未推送 ${git.aheadCount}`)
+  }
+  if (git.branch !== "(detached)" && !git.hasUpstream && !git.isDefaultBranch) {
+    parts.push(en ? "no upstream" : "无上游")
+  }
+  if (git.branch !== "(detached)" && !git.isDefaultBranch && git.defaultBranch) {
+    parts.push(en ? `unmerged ${git.unmergedCount}` : `未合流 ${git.unmergedCount}`)
+  }
+  return parts.join(" · ")
+}

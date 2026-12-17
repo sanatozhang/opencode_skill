@@ -5,6 +5,7 @@
   "recapShowByDefault": true,
   "focusEnabled": true,
   "driftGuardEnabled": true,
+  "gitGuardEnabled": true,
   "autoSteerOnDrift": true,
   "propagateToSubagents": true,
   "driftCheckInterval": 8,
