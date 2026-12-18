@@ -5,6 +5,7 @@
  * from disk in `readPlanFile`) so it can be unit-tested with `node --test`
  * without the OpenCode host runtime.
  */
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -887,10 +888,89 @@ export function isVerifyCommand(
   return looksLikeVerifyTool(cmd)
 }
 
+export type AggregateVerifyStatus = "none" | "passed" | "failed" | "incomplete" | "unknown"
+
+export interface VerificationSummary {
+  status: AggregateVerifyStatus
+  missingPlanCommands: string[]
+  failedPlanCommands: Array<{ cmd: string; status: VerifyOutcome }>
+  failedExtraCommands: Array<{ cmd: string; status: VerifyOutcome }>
+  allPlanPassed: boolean
+}
+
+/**
+ * Aggregate post-edit verification state across ALL observed commands (plan Section 7 + extra).
+ * A failed/unknown observation is sticky until re-run (or cleared by a successful edit); a later
+ * passing lint command never masks an earlier failed test run.
+ */
+export function summarizeVerificationState(input: {
+  lastEditSeq: number
+  lastVerifySeq: number
+  lastVerifyStatus: VerifyOutcome | "none"
+  planVerifyCommands: string[]
+  planVerifyObserved: ReadonlyMap<string, VerifyOutcome>
+  extraVerifyByCmd: ReadonlyMap<string, VerifyOutcome>
+}): VerificationSummary {
+  const missingPlanCommands: string[] = []
+  const failedPlanCommands: Array<{ cmd: string; status: VerifyOutcome }> = []
+  for (const cmd of input.planVerifyCommands) {
+    const outcome = input.planVerifyObserved.get(cmd)
+    if (!outcome) missingPlanCommands.push(cmd)
+    else if (outcome !== "passed") failedPlanCommands.push({ cmd, status: outcome })
+  }
+  const failedExtraCommands: Array<{ cmd: string; status: VerifyOutcome }> = []
+  for (const [cmd, status] of input.extraVerifyByCmd.entries()) {
+    if (status !== "passed") failedExtraCommands.push({ cmd, status })
+  }
+  const allPlanPassed =
+    input.planVerifyCommands.length > 0 &&
+    missingPlanCommands.length === 0 &&
+    failedPlanCommands.length === 0
+
+  if (input.lastVerifySeq === 0 || (input.lastEditSeq > 0 && input.lastVerifySeq < input.lastEditSeq)) {
+    return {
+      status: "none",
+      missingPlanCommands,
+      failedPlanCommands,
+      failedExtraCommands,
+      allPlanPassed,
+    }
+  }
+
+  const anyFailed =
+    failedPlanCommands.some((c) => c.status === "failed") ||
+    failedExtraCommands.some((c) => c.status === "failed") ||
+    [...input.planVerifyObserved.values()].some((v) => v === "failed") ||
+    [...input.extraVerifyByCmd.values()].some((v) => v === "failed")
+  const anyUnknown =
+    failedPlanCommands.some((c) => c.status === "unknown") ||
+    failedExtraCommands.some((c) => c.status === "unknown") ||
+    [...input.planVerifyObserved.values()].some((v) => v === "unknown") ||
+    [...input.extraVerifyByCmd.values()].some((v) => v === "unknown")
+
+  let status: AggregateVerifyStatus
+  if (anyFailed) status = "failed"
+  else if (anyUnknown) status = "unknown"
+  else if (input.planVerifyCommands.length > 0 && missingPlanCommands.length > 0) status = "incomplete"
+  else if (input.lastVerifyStatus === "passed") status = "passed"
+  else if (input.lastVerifyStatus === "failed") status = "failed"
+  else if (input.lastVerifyStatus === "unknown") status = "unknown"
+  else status = "none"
+
+  return {
+    status,
+    missingPlanCommands,
+    failedPlanCommands,
+    failedExtraCommands,
+    allPlanPassed,
+  }
+}
+
 /**
  * True when a coder's post-edit verification is clean enough for the blind-review Speed Guard to
  * skip duplicate test/build runs. In parallel waves each sibling coder owns a subset of the Section 7
  * commands, so 1+ observed pass with zero failed/unknown observations counts as clean.
+ * Extra (non-plan) verification commands are checked FIRST: any failed/unknown extra command blocks.
  */
 export function isCoderVerifiedCleanForSpeedGuard(input: {
   lastEditSeq: number
@@ -898,6 +978,7 @@ export function isCoderVerifiedCleanForSpeedGuard(input: {
   lastVerifyStatus: VerifyOutcome | "none"
   planVerifyCommands: string[]
   planVerifyObserved: ReadonlyMap<string, VerifyOutcome>
+  extraVerifyByCmd?: ReadonlyMap<string, VerifyOutcome>
   isParallelWave?: boolean
 }): boolean {
   const base =
@@ -905,6 +986,11 @@ export function isCoderVerifiedCleanForSpeedGuard(input: {
     input.lastVerifySeq >= input.lastEditSeq &&
     input.lastVerifyStatus === "passed"
   if (!base) return false
+  if (input.extraVerifyByCmd) {
+    for (const outcome of input.extraVerifyByCmd.values()) {
+      if (outcome === "failed" || outcome === "unknown") return false
+    }
+  }
   if (input.planVerifyCommands.length === 0) return true
   if (input.planVerifyCommands.every((pc) => input.planVerifyObserved.get(pc) === "passed")) return true
   if (input.isParallelWave === true) {
@@ -916,6 +1002,145 @@ export function isCoderVerifiedCleanForSpeedGuard(input: {
     return anyPassed
   }
   return false
+}
+
+// ---------------------------------------------------------------------------
+// Blind coder-review dispatch vs completion/verdict evidence
+// ---------------------------------------------------------------------------
+
+export type ReviewVerdict = "PASS" | "CHANGES_REQUESTED" | "UNKNOWN"
+
+export interface ReviewRunRecord {
+  childSessionID: string
+  agent: string
+  targetEditSeq: number
+  status: "running" | "completed" | "failed" | "cancelled"
+  verdict?: ReviewVerdict
+  startedAt: number
+  completedAt?: number
+}
+
+const NEGATED_BLOCKING_RE =
+  /(?<!no\s+|not\s+|without\s+|non-|nothing\s+)(?<!no\s+\w+\s+|not\s+\w+\s+)\bBLOCKING\b/i
+const BLOCKING_HEADING_RE =
+  /^(?:[-*+]\s*)?\*{0,2}blocking\s+(?:findings?|issues?|defects?|problems?|gaps?|notes?|changes?|concerns?|items?|blockers?)\b/i
+const BLOCKING_NONE_RE =
+  /^(?:[-*+]\s*)?\*{0,2}blocking\*{0,2}\s*[:：]\s*\*{0,2}\s*(?:none|no\b|n\/a)\b/i
+
+function hasExplicitBlockingVerdict(text: string): boolean {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    // Never treat "Blocking Findings: None" / "Blocking Issues: ..." section headings as a verdict.
+    if (BLOCKING_HEADING_RE.test(line)) continue
+    if (!NEGATED_BLOCKING_RE.test(line)) continue
+    if (BLOCKING_NONE_RE.test(line)) continue
+    return true
+  }
+  return false
+}
+
+/** Extract an explicit review verdict from the final assistant text of a `coder-review` run. */
+export function extractReviewVerdict(text: string): ReviewVerdict {
+  if (typeof text !== "string" || !text.trim()) return "UNKNOWN"
+  // 1. Explicit `Verdict:` line/token wins (both the PASS and FIX_NEEDED/CLEAN output formats).
+  const verdictLine = text.match(
+    /^\s*(?:[-*+]\s*)?\*{0,2}verdict\*{0,2}\s*[:：]\s*(.+)$/im,
+  )
+  if (verdictLine) {
+    const verdictValue = verdictLine[1]!
+      .replace(/[`*]/g, "")
+      .replace(/^_+|_+$/g, "")
+      .trim()
+    const changesOnLine =
+      /^(?:CHANGES[\s_-]+REQUESTED|NEEDS_FIX|FIX_NEEDED|BLOCKING)\b/i.test(verdictValue) ||
+      /(?<!no\s+|not\s+|without\s+)\bCHANGES[\s_-]+REQUESTED\b/i.test(verdictValue) ||
+      /\b(?:NEEDS_FIX|FIX_NEEDED)\b/i.test(verdictValue)
+    if (changesOnLine) return "CHANGES_REQUESTED"
+    if (/\b(?:PASS(?:ED)?|APPROVED|NO_BLOCKING|CLEAN)\b/i.test(verdictValue)) return "PASS"
+  }
+  // 2. Explicit change tokens anywhere in the final answer.
+  const explicitChanges =
+    /(?<!no\s+|not\s+|without\s+)\bCHANGES[\s_-]+REQUESTED\b/i.test(text) ||
+    /\bNEEDS_FIX\b/i.test(text) ||
+    /\bFIX_NEEDED\b/i.test(text)
+  if (explicitChanges) return "CHANGES_REQUESTED"
+  // 3. Explicit pass tokens (PASS / PASSED / APPROVED / NO_BLOCKING / CLEAN).
+  const explicitPass =
+    /\bPASS(?:ED)?\b/i.test(text) ||
+    /\bAPPROVED\b/i.test(text) ||
+    /\bNO_BLOCKING\b/i.test(text) ||
+    /\bCLEAN\b/i.test(text)
+  if (explicitPass) return "PASS"
+  // 4. Bare unnegated BLOCKING prose (never section headings like "Blocking Findings: None").
+  return hasExplicitBlockingVerdict(text) ? "CHANGES_REQUESTED" : "UNKNOWN"
+}
+
+/**
+ * Summarize fresh `coder-review` evidence tied to the latest edit. Dispatch/running never counts as
+ * completed evidence; only a run completed on the current `lastEditSeq` reports YES.
+ */
+export function summarizeFreshCoderReviews(input: {
+  enabled: boolean
+  lastEditSeq: number
+  runs: Iterable<ReviewRunRecord>
+}): {
+  hasValidCompletedForLatestEdit: boolean
+  hasActiveOrCompletedForLatestEdit: boolean
+  summaryLine: string
+} {
+  const runs = Array.from(input.runs)
+  if (!input.enabled) {
+    return {
+      hasValidCompletedForLatestEdit: false,
+      hasActiveOrCompletedForLatestEdit: false,
+      summaryLine: "DISABLED",
+    }
+  }
+  const hasLatest = input.lastEditSeq > 0
+  const forLatest = hasLatest ? runs.filter((r) => r.targetEditSeq === input.lastEditSeq) : []
+  const completedLatest = forLatest.filter((r) => r.status === "completed")
+  const hasValidCompletedForLatestEdit = completedLatest.length > 0
+  const hasActiveOrCompletedForLatestEdit = forLatest.some(
+    (r) => r.status === "running" || r.status === "completed",
+  )
+
+  if (hasValidCompletedForLatestEdit) {
+    let verdict: ReviewVerdict = "UNKNOWN"
+    if (completedLatest.some((r) => r.verdict === "CHANGES_REQUESTED")) verdict = "CHANGES_REQUESTED"
+    else if (completedLatest.some((r) => r.verdict === "PASS")) verdict = "PASS"
+    return {
+      hasValidCompletedForLatestEdit,
+      hasActiveOrCompletedForLatestEdit,
+      summaryLine: `YES (completed on latest edit, verdict: ${verdict}; ${completedLatest.length}x this edit, ${runs.length}x total)`,
+    }
+  }
+  if (forLatest.some((r) => r.status === "running")) {
+    return {
+      hasValidCompletedForLatestEdit,
+      hasActiveOrCompletedForLatestEdit,
+      summaryLine: `IN_PROGRESS (dispatched on latest edit, awaiting completion — not yet verified)`,
+    }
+  }
+  if (forLatest.length > 0) {
+    return {
+      hasValidCompletedForLatestEdit,
+      hasActiveOrCompletedForLatestEdit,
+      summaryLine: `INCOMPLETE (latest review failed/cancelled — rerun before reporting)`,
+    }
+  }
+  if (hasLatest && runs.some((r) => r.targetEditSeq < input.lastEditSeq)) {
+    return {
+      hasValidCompletedForLatestEdit,
+      hasActiveOrCompletedForLatestEdit,
+      summaryLine: `STALE (code edited after review)`,
+    }
+  }
+  return {
+    hasValidCompletedForLatestEdit,
+    hasActiveOrCompletedForLatestEdit,
+    summaryLine: `NO (Coder skipped blind self-review)`,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,6 +1376,34 @@ function* iterateSection(content: string, matches: SectionMatcher): Generator<{ 
   }
 }
 
+const isAllowedFilesSectionTitle = (title: string): boolean =>
+  title.includes("allowed files") ||
+  title.includes("file-by-file") ||
+  title.includes("change plan") ||
+  title.includes("允许修改") ||
+  title.includes("文件清单")
+
+const isVerifySectionTitle = (title: string): boolean =>
+  title.includes("verification command") ||
+  title.includes("verify command") ||
+  title.includes("reproduction & verification") ||
+  title.includes("验证命令") ||
+  title.includes("复现与验证")
+
+function sectionHeadingExists(content: string, matches: SectionMatcher): boolean {
+  let inCodeFence = false
+  for (const line of content.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inCodeFence = !inCodeFence
+      continue
+    }
+    if (inCodeFence) continue
+    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/)
+    if (headingMatch && matches(headingMatch[2]!.toLowerCase())) return true
+  }
+  return false
+}
+
 export function parseAllowedFilesFromPlanContent(
   content: string,
   statPath?: (p: string) => PathKind,
@@ -1161,14 +1414,24 @@ export function parseAllowedFilesFromPlanContent(
     const accepted = acceptPlanPath(raw, statPath)
     if (accepted) found.add(accepted)
   }
-  const isAllowedSection = (title: string) =>
-    title.includes("allowed files") ||
-    title.includes("file-by-file") ||
-    title.includes("change plan") ||
-    title.includes("允许修改") ||
-    title.includes("文件清单")
-  for (const { line, inFence } of iterateSection(content, isAllowedSection)) {
-    if (inFence) continue
+  for (const { line, inFence } of iterateSection(content, isAllowedFilesSectionTitle)) {
+    if (inFence) {
+      // Fenced code blocks inside the Allowed Files section: accept the first backticked or
+      // path-like token per line, ignoring blank/comment/fence-header lines.
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//") || /^```/.test(trimmed)) {
+        continue
+      }
+      const backtick = trimmed.match(/`([^`]+)`/)
+      if (backtick) {
+        add(backtick[1]!.trim())
+        continue
+      }
+      const withoutBullet = trimmed.replace(/^[-*+]\s+/, "").replace(/^\d+[.)]\s+/, "")
+      const tokenMatch = withoutBullet.match(/^[^\s:：,;()]+/)
+      if (tokenMatch) add(tokenMatch[0]!.replace(/[`"'.,;]+$/g, ""))
+      continue
+    }
     for (const match of line.matchAll(/`([^`]+)`/g)) add(match[1]!.trim())
     const bulletMatch = line.match(/^\s*[-*]\s+(?:\[.\]\s+)?([^\s`():：]+)(?:\s|$)/)
     if (bulletMatch) add(bulletMatch[1]!.trim())
@@ -1179,13 +1442,7 @@ export function parseAllowedFilesFromPlanContent(
 /** Extract the exact commands listed in the plan's "Verification Commands" section (Section 7). */
 export function parseVerifyCommandsFromPlanContent(content: string): string[] {
   const found = new Set<string>()
-  const isVerifySection = (title: string) =>
-    title.includes("verification command") ||
-    title.includes("verify command") ||
-    title.includes("reproduction & verification") ||
-    title.includes("验证命令") ||
-    title.includes("复现与验证")
-  for (const { line, inFence } of iterateSection(content, isVerifySection)) {
+  for (const { line, inFence } of iterateSection(content, isVerifySectionTitle)) {
     if (inFence) {
       const t = line.trim().replace(/^\$\s+/, "")
       if (t && !t.startsWith("#") && looksLikeShellCommand(t)) found.add(t)
@@ -1207,6 +1464,70 @@ export function readPlanFile(planPath: string): string {
     return fs.readFileSync(planPath, "utf8")
   } catch {
     return ""
+  }
+}
+
+export type PlanParseStatus = "ok" | "missing_sections" | "read_error"
+
+export interface PlanSnapshot {
+  planPath: string
+  /** 12-char sha256 hex of the raw plan content, or `"read_error"`. */
+  version: string
+  parseStatus: PlanParseStatus
+  allowedFiles: string[]
+  allowedSectionFound: boolean
+  verifyCommands: string[]
+  verifySectionFound: boolean
+}
+
+function hashPlanContent(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex").slice(0, 12)
+}
+
+function emptyReadErrorSnapshot(planPath: string): PlanSnapshot {
+  return {
+    planPath,
+    version: "read_error",
+    parseStatus: "read_error",
+    allowedFiles: [],
+    allowedSectionFound: false,
+    verifyCommands: [],
+    verifySectionFound: false,
+  }
+}
+
+/** Parse raw plan content (or `null`/`undefined` for unreadable) into an atomic snapshot. */
+export function parsePlanSnapshot(
+  planPath: string,
+  content: string | null | undefined,
+  statPath?: (p: string) => PathKind,
+): PlanSnapshot {
+  if (content === null || content === undefined) return emptyReadErrorSnapshot(planPath)
+  const allowedFiles = parseAllowedFilesFromPlanContent(content, statPath)
+  const verifyCommands = parseVerifyCommandsFromPlanContent(content)
+  const allowedSectionFound = sectionHeadingExists(content, isAllowedFilesSectionTitle)
+  const verifySectionFound = sectionHeadingExists(content, isVerifySectionTitle)
+  return {
+    planPath,
+    version: hashPlanContent(content),
+    parseStatus: allowedSectionFound && verifySectionFound ? "ok" : "missing_sections",
+    allowedFiles,
+    allowedSectionFound,
+    verifyCommands,
+    verifySectionFound,
+  }
+}
+
+/** Read a plan file from disk into a snapshot; any read error yields `parseStatus: "read_error"`. */
+export function readPlanSnapshot(
+  planPath: string,
+  statPath?: (p: string) => PathKind,
+): PlanSnapshot {
+  try {
+    const content = fs.readFileSync(planPath, "utf8")
+    return parsePlanSnapshot(planPath, content, statPath)
+  } catch {
+    return emptyReadErrorSnapshot(planPath)
   }
 }
 
@@ -1243,9 +1564,13 @@ export function isPlanDocPath(rawPath: string, workdir: string, legacyPlanDir: s
 const PLAN_PATH_IN_TEXT_RE =
   /(?:~\/|(?:\/[^\s`"'()<>]+)?\/|\.?\/)?\.opencode\/(?:docs\/(?!issues\/)|plans?\/)[^\s`"'()<>]+?\.md\b/g
 
+const PLAN_PATH_CUE_RE = /(?:\b(?:execute|follow|implement)\b|plan\s*:|按照|执行)/i
+
 /**
- * Extract an existing plan file path referenced in a prompt. Prefers `.opencode/docs/plans/`
- * over other locations when multiple paths appear, and never treats `.opencode/docs/issues/` as a plan.
+ * Extract an existing plan file path referenced in a prompt. When multiple existing plans appear:
+ * prefer the one immediately preceded by an execution cue (`execute` / `follow` / `implement` /
+ * `plan:` / `按照` / `执行`), otherwise the last existing `.opencode/docs/plans/` path, otherwise
+ * the last existing match. Never treats `.opencode/docs/issues/` as a plan.
  */
 export function extractPlanPathFromText(
   promptText: string,
@@ -1253,21 +1578,31 @@ export function extractPlanPathFromText(
   exists: (absPath: string) => boolean = fs.existsSync,
 ): string | undefined {
   if (!promptText) return undefined
-  const candidates: string[] = []
+  const candidates: Array<{ raw: string; index: number }> = []
   let m: RegExpExecArray | null
   PLAN_PATH_IN_TEXT_RE.lastIndex = 0
   while ((m = PLAN_PATH_IN_TEXT_RE.exec(promptText)) !== null) {
-    candidates.push(m[0])
+    candidates.push({ raw: m[0], index: m.index })
   }
-  const existing: string[] = []
-  for (const raw of candidates) {
-    const expanded = expandHomeDir(raw)
-    const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(workdir, expanded)
-    if (exists(resolved)) existing.push(resolved)
+  const existing: Array<{ resolved: string; index: number }> = []
+  for (const candidate of candidates) {
+    const expanded = expandHomeDir(candidate.raw)
+    const resolved = path.isAbsolute(expanded)
+      ? path.resolve(expanded)
+      : path.resolve(workdir, expanded)
+    if (exists(resolved)) existing.push({ resolved, index: candidate.index })
   }
   if (existing.length === 0) return undefined
-  const preferred = existing.find((p) => p.replace(/\\/g, "/").includes(`/${DOCS_PLANS_REL_DIR}/`))
-  return preferred ?? existing[0]
+  if (existing.length === 1) return existing[0]!.resolved
+  const cued = existing.filter(({ index }) =>
+    PLAN_PATH_CUE_RE.test(promptText.slice(Math.max(0, index - 40), index)),
+  )
+  if (cued.length > 0) return cued[cued.length - 1]!.resolved
+  const preferred = existing.filter(({ resolved }) =>
+    resolved.replace(/\\/g, "/").includes(`/${DOCS_PLANS_REL_DIR}/`),
+  )
+  if (preferred.length > 0) return preferred[preferred.length - 1]!.resolved
+  return existing[existing.length - 1]!.resolved
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,17 +1965,86 @@ export function shouldTriggerCoderSelfReflection(input: {
   lastDiffSeq: number
   stageBNudgedEditSeq: number
   freshCoderReview: boolean
-  freshReviewsThisRound: number
+  freshReviewsThisRound?: number
   selfReflectionNudgesThisRound: number
+  aggregateVerifyStatus?: AggregateVerifyStatus
+  hasActiveOrCompletedReviewForLatestEdit?: boolean
 }): boolean {
+  const verifyClean =
+    input.aggregateVerifyStatus !== undefined
+      ? input.aggregateVerifyStatus === "passed"
+      : input.lastVerifySeq >= input.lastEditSeq && input.lastVerifyStatus === "passed"
+  const reviewGate = input.freshCoderReview
+    ? input.hasActiveOrCompletedReviewForLatestEdit !== undefined
+      ? !input.hasActiveOrCompletedReviewForLatestEdit
+      : (input.freshReviewsThisRound ?? 0) === 0
+    : input.selfReflectionNudgesThisRound === 0
   return (
     input.editedCount > 0 &&
-    input.lastVerifySeq >= input.lastEditSeq &&
-    input.lastVerifyStatus === "passed" &&
+    verifyClean &&
     input.lastDiffSeq >= input.lastEditSeq &&
     input.stageBNudgedEditSeq !== input.lastEditSeq &&
-    (input.freshCoderReview
-      ? input.freshReviewsThisRound === 0
-      : input.selfReflectionNudgesThisRound === 0)
+    reviewGate
   )
+}
+
+// ---------------------------------------------------------------------------
+// Noisy-output & cache-truncation guards
+// ---------------------------------------------------------------------------
+
+const NOISY_BINARY_OR_GENERATED_PATH_RE =
+  /\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|zip|tar|gz|wasm|map)$/i
+const NOISY_GENERATED_BASENAMES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+])
+const NOISY_MINIFIED_RE = /\.min\.(?:js|css)$/i
+
+/** True for binary/image archives, minified bundles, source maps, and lockfiles (noisy full reads). */
+export function isNoisyBinaryOrGeneratedReadPath(filePath: string): boolean {
+  if (typeof filePath !== "string") return false
+  const trimmed = filePath.trim()
+  if (!trimmed) return false
+  const clean = trimmed.split(/[?#]/, 1)[0]!.replace(/\\/g, "/")
+  const base = path.posix.basename(clean).toLowerCase()
+  if (!base) return false
+  if (NOISY_GENERATED_BASENAMES.has(base)) return true
+  if (NOISY_MINIFIED_RE.test(base)) return true
+  return NOISY_BINARY_OR_GENERATED_PATH_RE.test(base)
+}
+
+/** True when the prompt cache was truncated: huge input but almost no cache read. */
+export function detectCacheTruncation(inputTokens: number, cacheReadTokens: number): boolean {
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheReadTokens)) return false
+  return inputTokens >= 300_000 && cacheReadTokens < inputTokens * 0.1
+}
+
+export function buildNoisyReadNudge(language: "zh" | "en", filePath: string): string {
+  const shown = filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath
+  if (language === "en") {
+    return `[ab-mode NOISY READ] \`${shown}\` is a binary/image/generated file whose contents are huge and stay in your main context for the whole session. Do not read it whole again — use \`grep\`/metadata/scripted inspection, slice with \`offset\`/\`limit\`, or delegate to an \`explore\` subagent.`
+  }
+  return `[ab-mode NOISY READ] \`${shown}\` 是二进制/图片/生成类文件，完整读取会占用巨量主上下文并持续保留。请勿再次整读——改用 \`grep\`/元数据/脚本化检查、用 \`offset\`/\`limit\` 分片，或交给 \`explore\` 子代理处理。`
+}
+
+export function buildHugeExecuteNudge(language: "zh" | "en", chars: number): string {
+  const k = Math.max(1, Math.round(chars / 1000))
+  if (language === "en") {
+    return `[ab-mode HUGE OUTPUT] That command returned ~${k}k chars, which stays in your main context for the whole session. Filter output with \`head\`/\`tail\`/\`grep\`/quiet flags, write large logs to /tmp and read slices, or delegate broad runs to an \`explore\` subagent.`
+  }
+  return `[ab-mode HUGE OUTPUT] 刚才的命令输出约 ${k}k 字符，会一直留在主上下文。请用 \`head\`/\`tail\`/\`grep\` 或静默参数过滤输出，把大日志写到 /tmp 后分片读取，或交给 \`explore\` 子代理执行。`
+}
+
+export function buildCacheTruncationNudge(
+  language: "zh" | "en",
+  inputTokens: number,
+  cacheReadTokens: number,
+): string {
+  const inputK = Math.max(0, Math.round(inputTokens / 1000))
+  const cacheK = Math.max(0, Math.round(cacheReadTokens / 1000))
+  if (language === "en") {
+    return `[ab-mode CACHE TRUNCATION] Input is ~${inputK}k tokens but cache-read is only ~${cacheK}k (<10%) — the prompt cache appears truncated, so every step pays full uncached price. Run \`/compact\` or start a fresh task with \`/ab --new <task>\` after the current checkpoint.`
+  }
+  return `[ab-mode CACHE TRUNCATION] 当前输入约 ${inputK}k tokens，但缓存命中仅约 ${cacheK}k（<10%）——提示词缓存疑似被截断，每一步都在按全量未缓存计费。请完成当前检查点后执行 \`/compact\` 或用 \`/ab --new <新任务>\` 开新会话。`
 }

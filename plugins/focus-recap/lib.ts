@@ -57,8 +57,32 @@ export type AnchorDecision = { action: "keep" } | { action: "replace"; topic: st
  * LLM re-word constraints constantly; now the anchor is only replaced on a real change:
  *  - `{"keep": true}` from the helper keeps the previous anchor byte-identical;
  *  - a plan-sourced anchor (approved A/B plan) is sticky unless the user explicitly pivots;
+ *  - for auto anchors without a pivot, only genuinely new/changed rules replace the anchor, and
+ *    `prev.topic` is preserved so cosmetic topic rewording never churns the instruction entry;
  *  - an explicit `/focus refresh` (force) always replaces.
  */
+function normalizeRuleSet(value: unknown): Set<string> {
+  const out = new Set<string>()
+  if (!Array.isArray(value)) return out
+  for (const item of value) {
+    if (typeof item !== "string") continue
+    const normalized = item.trim().replace(/\s+/g, " ").toLowerCase()
+    if (normalized) out.add(normalized)
+  }
+  return out
+}
+
+/** True when the two rule sets differ (additions, removals or edits), ignoring case, spacing and order. */
+function hasSubstantiveRuleChange(prevRules: unknown, nextRules: unknown): boolean {
+  const prevSet = normalizeRuleSet(prevRules)
+  const nextSet = normalizeRuleSet(nextRules)
+  if (prevSet.size !== nextSet.size) return true
+  for (const rule of nextSet) {
+    if (!prevSet.has(rule)) return true
+  }
+  return false
+}
+
 export function decideAnchorUpdate(
   prev: AnchorLike | null,
   parsed: Record<string, any> | null,
@@ -69,6 +93,28 @@ export function decideAnchorUpdate(
   if (!force && prev) {
     if (parsed.keep === true) return { action: "keep" }
     if (prev.source === "plan" && parsed.pivot !== true) return { action: "keep" }
+    if (prev.source === "auto" && parsed.pivot !== true) {
+      // Fall back to previous rules when the helper omits a field instead of wiping existing
+      // constraints; keep `prev.topic` so non-pivot rule changes don't churn anchor wording.
+      const nextConstraints = Array.isArray(parsed.constraints)
+        ? parsed.constraints
+        : prev.constraints
+      const nextOutOfScope = Array.isArray(parsed.outOfScope)
+        ? parsed.outOfScope
+        : prev.outOfScope
+      if (
+        !hasSubstantiveRuleChange(prev.constraints, nextConstraints) &&
+        !hasSubstantiveRuleChange(prev.outOfScope, nextOutOfScope)
+      ) {
+        return { action: "keep" }
+      }
+      return {
+        action: "replace",
+        topic: prev.topic,
+        constraints: nextConstraints,
+        outOfScope: nextOutOfScope,
+      }
+    }
   }
   if (!hasTopic) return { action: "keep" }
   return {

@@ -14,8 +14,11 @@ import {
   HARD_MIN_ROUNDS,
   TEMP_WRITE_ROOTS,
   applyDefaultVariant,
+  buildCacheTruncationNudge,
   buildCoderSelfReflectionNudge,
   buildContextWatermarkNudge,
+  buildHugeExecuteNudge,
+  buildNoisyReadNudge,
   buildPlanSelfCheckNudge,
   buildPostCoderReviewNudge,
   buildPrimaryExploreOutsourceNudge,
@@ -23,14 +26,17 @@ import {
   collectDeclaredVariants,
   collectMcpServerNames,
   computeWatchdogStallThresholdMs,
+  detectCacheTruncation,
   extractExecFileStdout,
   extractPlanPathFromText,
+  extractReviewVerdict,
   mcpToolDenyRules,
   extractSessionIDFromText,
   formatDurationMs,
   hasActiveBuildProcess,
   isCoderVerifiedCleanForSpeedGuard,
   isLongBuildCommand,
+  isNoisyBinaryOrGeneratedReadPath,
   isPlanDocPath,
   isReadOnlyExploreShell,
   isSessionDoneFromInfo,
@@ -38,15 +44,20 @@ import {
   isVerifyCommand,
   isWriteShellCommand,
   matchPlanVerifyCommands,
-  parseAllowedFilesFromPlanContent,
+  normalizeVerifySegment,
   parseEffort,
   parseExploreModelSpec,
   parseRoundDirective,
-  parseVerifyCommandsFromPlanContent,
-  readPlanFile,
+  readPlanSnapshot,
   shouldTriggerCoderSelfReflection,
+  summarizeFreshCoderReviews,
+  summarizeVerificationState,
   type ABEffort,
   type PathKind,
+  type PlanParseStatus,
+  type PlanSnapshot,
+  type ReviewRunRecord,
+  type ReviewVerdict,
   type VerifyOutcome,
 } from "./lib.js"
 
@@ -233,6 +244,8 @@ interface ABSessionState {
   autoSaveDocsOverride?: boolean
   planPath?: string
   allowedFiles?: string[]
+  /** Atomic snapshot of the active plan (path, content version, parsed scope & verify commands). */
+  planSnapshot?: PlanSnapshot
   /** Plan Section 7 verification commands (parsed when a coder is dispatched). */
   verifyCommands?: string[]
   updatedAt: number
@@ -241,6 +254,8 @@ interface ABSessionState {
 interface CoderAudit {
   parentSessionID?: string
   planPath?: string
+  planVersion?: string
+  planParseStatus?: PlanParseStatus
   allowedFiles: string[]
   readFiles: Set<string>
   editedFiles: Set<string>
@@ -256,7 +271,12 @@ interface CoderAudit {
   lastVerifyExitCode?: number
   lastDiffSeq: number
   freshReviewsTotal: number
-  freshReviewsThisRound: number
+  /** Fresh `coder-review` dispatches this round (cap accounting only — never completion evidence). */
+  freshReviewDispatchesThisRound: number
+  /** Reserved `coder-review` permission slots not yet settled by `execute.after`. */
+  pendingFreshReviewSlots: number
+  /** Completion/verdict records for `coder-review` children, tied to `targetEditSeq`. */
+  freshReviewRuns: Map<string, ReviewRunRecord>
   /** Stage A self-reflection nudges appended this round (caps default medium at 1 per round). */
   selfReflectionNudgesThisRound: number
   verifyCommands: Array<{ cmd: string; status: VerifyOutcome; exitCode?: number }>
@@ -264,6 +284,12 @@ interface CoderAudit {
   planVerifyCommands: string[]
   /** Plan commands observed AFTER the last edit -> outcome (cleared on every edit). */
   planVerifyObserved: Map<string, VerifyOutcome>
+  /** Non-plan verification commands observed AFTER the last edit -> outcome (rerun updates in place). */
+  extraVerifyByCmd: Map<string, VerifyOutcome>
+  /** Launch-bound edit seqs for in-flight shell commands keyed by normalized command string (FIFO). */
+  inFlightShellEditSeqs: Map<string, number[]>
+  /** Count of late-arriving verification results dropped because a newer edit landed mid-flight. */
+  staleVerifyDrops: number
   /** `lastEditSeq` at which the Stage A -> Stage B nudge was last appended (nudge once per edit generation). */
   stageBNudgedEditSeq: number
   /** `seq` at which this audit was last shown to Model A (re-delivered only after new activity). */
@@ -610,6 +636,33 @@ function normalizeSessionState(raw: unknown, fallbackRounds: number): ABSessionS
     allowedFiles: Array.isArray(obj.allowedFiles)
       ? obj.allowedFiles.filter((x): x is string => typeof x === "string" && x.length > 0)
       : undefined,
+    planSnapshot: (() => {
+      const snap = obj.planSnapshot as Record<string, unknown> | undefined
+      if (
+        !snap ||
+        typeof snap !== "object" ||
+        typeof snap.planPath !== "string" ||
+        typeof snap.version !== "string" ||
+        (snap.parseStatus !== "ok" &&
+          snap.parseStatus !== "missing_sections" &&
+          snap.parseStatus !== "read_error")
+      ) {
+        return undefined
+      }
+      return {
+        planPath: snap.planPath,
+        version: snap.version,
+        parseStatus: snap.parseStatus,
+        allowedFiles: Array.isArray(snap.allowedFiles)
+          ? snap.allowedFiles.filter((x): x is string => typeof x === "string")
+          : [],
+        allowedSectionFound: Boolean(snap.allowedSectionFound),
+        verifyCommands: Array.isArray(snap.verifyCommands)
+          ? snap.verifyCommands.filter((x): x is string => typeof x === "string")
+          : [],
+        verifySectionFound: Boolean(snap.verifySectionFound),
+      }
+    })(),
     verifyCommands: Array.isArray(obj.verifyCommands)
       ? obj.verifyCommands.filter((x): x is string => typeof x === "string" && x.length > 0)
       : undefined,
@@ -638,8 +691,8 @@ function displayPath(absPath: string, workdir: string): string {
   return absPath
 }
 
-function parseAllowedFilesFromPlan(planPath: string, workdir: string): string[] {
-  const statPath = (p: string): PathKind => {
+function statPathForWorkdir(workdir: string): (p: string) => PathKind {
+  return (p: string): PathKind => {
     try {
       const abs = path.isAbsolute(expandHome(p)) ? expandHome(p) : path.resolve(workdir, p)
       const st = fs.statSync(abs)
@@ -648,11 +701,27 @@ function parseAllowedFilesFromPlan(planPath: string, workdir: string): string[] 
       return undefined
     }
   }
-  return parseAllowedFilesFromPlanContent(readPlanFile(planPath), statPath)
 }
 
-function parseVerifyCommandsFromPlan(planPath: string): string[] {
-  return parseVerifyCommandsFromPlanContent(readPlanFile(planPath))
+/** Atomically replace an audit's plan scope with `snap`; a changed plan/version clears stale verify state. */
+function applyPlanSnapshotToAudit(audit: CoderAudit, snap: PlanSnapshot): void {
+  const prevPlanPath = audit.planPath
+  const prevVersion = audit.planVersion
+  audit.planPath = snap.planPath
+  audit.allowedFiles = [...snap.allowedFiles]
+  audit.planVerifyCommands = [...snap.verifyCommands]
+  audit.planVersion = snap.version
+  audit.planParseStatus = snap.parseStatus
+  if (prevPlanPath !== snap.planPath || prevVersion !== snap.version) {
+    audit.planVerifyObserved.clear()
+    audit.extraVerifyByCmd.clear()
+    audit.inFlightShellEditSeqs.clear()
+    audit.lastVerifyStatus = "none"
+    audit.lastVerifySeq = 0
+    audit.lastVerifyExitCode = undefined
+    audit.verifyCommands = []
+    audit.staleVerifyDrops = 0
+  }
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -771,7 +840,7 @@ function formatToolAction(toolName: string, input: any, workdir: string): string
  * per-session `ab-mode-state` instruction entry. Changing config therefore never rewrites agent
  * instructions/descriptions (which would invalidate the cached prompt prefix of every session).
  */
-const LIVE_STATE_HEADER = `**Live settings** (\`effort\`, Model A/B/C, \`exploreModel\`, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`autoSaveDocs\`, \`maxRounds\`) live in the \`ab-mode-state\` instruction entry — ALWAYS follow it over defaults. Round counter and coder \`sessionID\` are NOT there: read them from the latest \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\` note on your subagent tool result.`
+const LIVE_STATE_HEADER = `**Live settings** (\`effort\`, Model A/B/C, \`exploreModel\`, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`autoSaveDocs\`) live in the \`ab-mode-state\` instruction entry — ALWAYS follow it over defaults. Round budget/counter and coder \`sessionID\` are NOT there: read the round budget from dispatch/prompt/ab_update_config notes (e.g. \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\`) on your latest tool result.`
 
 function buildEffortGuidance(): string {
   return `### Verification Intensity (\`ab-mode-state.effort\`: \`low\` | \`medium\` | \`high\`)
@@ -887,7 +956,7 @@ ${buildPlanApprovalGuidance(5)}
 3. Each prompt must include: **exact plan file path**, its specific module/steps + **owned file list**, and a short \`description\` (shown in monitor); remind it to run plan Section 7 verification commands, self-reflect against the plan, and diff-check its files. ${CODER_STAGE_B_NOTE}
 4. Briefly tell the user Round 1 dispatched (list parallel modules if split) and end your turn to wait for \`<background-result kind="subagent">\`.
 
-### Phase 3 — Review & Optional Iteration (budget: \`ab-mode-state.maxRounds\`, hard cap ${HARD_MAX_ROUNDS})
+### Phase 3 — Review & Optional Iteration (budget: current session round budget from the latest \`[ab-mode] Coder Round N/M dispatched\` / prompt / \`ab_update_config\` note, hard cap ${HARD_MAX_ROUNDS})
 When ALL \`${CODER_AGENT_ID}\` tasks return \`<background-result>\`:
 1. Inspect the working tree via \`git status\` & \`git diff\` (with parallel coders, also verify cross-module integration & run full-repo tests/build/lint). Read the Objective Coder Audit attached to that result; if evidence is incomplete, \`UNKNOWN\`, or suspect, re-run read-only verification yourself.
 2. **Review Strategy**:
@@ -959,7 +1028,7 @@ ${buildPlanApprovalGuidance(6)}
 1. Dispatch \`subagent(agent: "${CODER_AGENT_ID}")\` with exact plan path, owned files, and explicit requirements to: implement the minimal surgical fix (NO unrelated refactoring); add/update the regression test proving the root cause is fixed (never weaken existing tests or swallow errors); run the exact reproduction + build/test/lint commands from Section 7 and report real outputs; ${CODER_STAGE_B_NOTE}
 2. Briefly notify the user Round 1 fix & verification dispatched and wait for \`<background-result kind="subagent">\`.
 
-### Phase 3 — Skeptical Review & Mandatory Independent Re-Verification (budget: \`ab-mode-state.maxRounds\`, hard cap ${HARD_MAX_ROUNDS})
+### Phase 3 — Skeptical Review & Mandatory Independent Re-Verification (budget: current session round budget from the latest \`[ab-mode] Coder Round N/M dispatched\` / prompt / \`ab_update_config\` note, hard cap ${HARD_MAX_ROUNDS})
 When \`${CODER_AGENT_ID}\` returns \`<background-result>\`:
 1. **NEVER blindly trust Model B's "fixed & tests passed" claim!**
    - Read \`git status\` & \`git diff\` line-by-line against your verified root cause + Objective Coder Audit. Check for symptom-masking, swallowed exceptions, loosened assertions, tautological mocks, missed sibling callers, out-of-scope edits.
@@ -1383,24 +1452,6 @@ export default Plugin.define({
     }
     await ctx.storage.set("config", config as unknown as Record<string, unknown>)
 
-    // Agent definitions (instructions / descriptions) are static per language; only the fields below
-    // change what `ctx.agent.transform` produces. Reload ONLY when they change, so ordinary config edits
-    // (rounds, review modes, ...) never rebuild agent prompts or invalidate any session's prompt cache.
-    const agentDefinitionKey = (c: ABConfig) =>
-      JSON.stringify([c.effort, c.modelA, c.modelB, c.planReviewModel, c.language, c.primarySkills])
-    let appliedAgentDefinitionKey = agentDefinitionKey(config)
-    const reloadAgentsIfNeeded = async (): Promise<void> => {
-      const key = agentDefinitionKey(config)
-      if (key === appliedAgentDefinitionKey) return
-      appliedAgentDefinitionKey = key
-      try {
-        await ctx.agent.reload()
-      } catch {
-        // Non-fatal: allow a retry on the next change.
-        appliedAgentDefinitionKey = ""
-      }
-    }
-
     // Sync config across all open project tabs whenever ~/.config/opencode/ab-mode.json changes.
     // Whichever path notices the change first (this mtime check from any hook, or the fs watcher)
     // also triggers the agent reload — previously the hook path updated `config` silently and the
@@ -1453,17 +1504,69 @@ export default Plugin.define({
     const withVariant = (modelSpec: string, variant: string | undefined) =>
       applyDefaultVariant(modelSpec, variant, supportsVariant)
 
+    // Agent definitions (instructions / descriptions) are static per language; only the resolved model
+    // refs + language + skills below change what `ctx.agent.transform` produces. Reload ONLY when they
+    // actually change, so edits producing identical resolved refs never rebuild agent prompts or
+    // invalidate any session's prompt cache.
+    const agentDefinitionKey = (c: ABConfig) => {
+      const preset = EFFORT_PRESETS[c.effort]
+      const modelARef = parseModelRef(withVariant(c.modelA, preset.modelAVariant))
+      const modelBRef = parseModelRef(withVariant(c.modelB, preset.modelBVariant))
+      const reviewARef = parseModelRef(withVariant(c.modelA, preset.reviewVariant))
+      const reviewBRef = parseModelRef(withVariant(c.modelB, preset.reviewVariant))
+      const planReviewArchSpec =
+        c.planReviewModel && parseModelRef(c.planReviewModel) ? c.planReviewModel : c.modelA
+      const planReviewArchRef = parseModelRef(
+        withVariant(planReviewArchSpec, preset.reviewVariant),
+      )
+      return JSON.stringify([
+        modelARef,
+        modelBRef,
+        reviewARef,
+        reviewBRef,
+        planReviewArchRef,
+        c.language,
+        c.primarySkills,
+      ])
+    }
+    let appliedAgentDefinitionKey = agentDefinitionKey(config)
+    const reloadAgentsIfNeeded = async (): Promise<void> => {
+      const key = agentDefinitionKey(config)
+      if (key === appliedAgentDefinitionKey) return
+      appliedAgentDefinitionKey = key
+      try {
+        await ctx.agent.reload()
+      } catch {
+        // Non-fatal: allow a retry on the next change.
+        appliedAgentDefinitionKey = ""
+      }
+    }
+
     const coderAudits = new Map<string, CoderAudit>()
     const latestCoderByParent = new Map<string, string>()
     const reviewerTrackers = new Map<
       string,
       { turns: Set<string>; fallbackTurns: number; lastNudgedTurn: number; startedAt: number }
     >()
+    /** Maps a `coder-review` child session to the parent coder session that dispatched it. */
+    const reviewParentCoderByChild = new Map<string, string>()
+    /** Last host poll timestamp per coder child (3s cooldown while still running). */
+    const lastAuditPollAt = new Map<string, number>()
+    // Per-call plan snapshots: never shared by waveKey (parallel coders share messageID only).
+    const dispatchPlanSnapshotByInput = new WeakMap<object, PlanSnapshot>()
+    const dispatchPlanSnapshotByCallID = new Map<string, PlanSnapshot>()
+    /** Serialized `ab-mode-state` payload hash per session (skip redundant host writes). */
+    const syncedInstructionHashBySession = new Map<string, string>()
 
     // Context-lean guardrail one-time nudge sets
     const hugeReadNudged = new Set<string>()
     const architectContextNudged = new Set<string>()
     const contextWatermarkLevel = new Map<string, 0 | 1 | 2>()
+    const contextWatermarkInFlight = new Map<string, Promise<string | undefined>>()
+    const cacheTruncationWarned = new Set<string>()
+    const noisyReadNudged = new Set<string>()
+    const noisyReadCountBySession = new Map<string, number>()
+    const hugeExecuteNudged = new Set<string>()
     const primaryToolCallCount = new Map<string, number>()
     const planSelfCheckNudged = new Set<string>()
     const primaryExploreState = new Map<
@@ -1498,7 +1601,46 @@ export default Plugin.define({
       }
     >()
     /** Root sessions can switch agent (Tab / role switch), so their cached meta expires; children never do. */
-    const ROOT_META_TTL_MS = 15_000
+    const ROOT_META_TTL_MS = 60_000
+
+    const modelRefToString = (ref: Pick<ModelRef, "providerID" | "id" | "variant">): string =>
+      `${ref.providerID}/${ref.id}${ref.variant ? `#${ref.variant}` : ""}`
+
+    /** Exact `providerID + id + (variant ?? "")` equality against a parsed ModelRef. */
+    const modelRefMatches = (infoModel: unknown, ref: ModelRef): boolean => {
+      if (!infoModel) return false
+      let providerID: string | undefined
+      let id: string | undefined
+      let variant: string | undefined
+      if (typeof infoModel === "string") {
+        const parsed = parseModelRef(infoModel)
+        if (!parsed) return false
+        providerID = parsed.providerID
+        id = parsed.id
+        variant = parsed.variant
+      } else if (typeof infoModel === "object") {
+        const obj = infoModel as Record<string, unknown>
+        if (typeof obj.providerID === "string") providerID = obj.providerID
+        if (typeof obj.id === "string") id = obj.id
+        if (typeof obj.variant === "string") variant = obj.variant
+      }
+      return (
+        providerID === ref.providerID && id === ref.id && (variant ?? "") === (ref.variant ?? "")
+      )
+    }
+
+    /** `ctx.session.switchModel` + refresh the cached session meta model string on success. */
+    const switchSessionModel = async (sessionID: string, ref: ModelRef): Promise<void> => {
+      await ctx.session.switchModel({ sessionID, model: ref })
+      const cached = sessionMetaCache.get(sessionID)
+      if (cached) {
+        sessionMetaCache.set(sessionID, {
+          ...cached,
+          model: modelRefToString(ref),
+          fetchedAt: Date.now(),
+        })
+      }
+    }
 
     const getEffectiveConfig = (state: ABSessionState) => {
       const effort: ABEffort = state.effortOverride ?? config.effort
@@ -1882,7 +2024,7 @@ export default Plugin.define({
                 const effNow = getEffectiveConfig(state)
                 const ref = parseModelRef(effNow.modelAEff) ?? parseModelRef(effNow.modelA)
                 if (ref) {
-                  await ctx.session.switchModel({ sessionID: raw.sessionID, model: ref })
+                  await switchSessionModel(raw.sessionID, ref)
                 }
               }
             } catch {
@@ -1908,6 +2050,7 @@ export default Plugin.define({
           state.coderSessionID = undefined
           state.planPath = undefined
           state.allowedFiles = undefined
+          state.planSnapshot = undefined
           state.verifyCommands = undefined
           latestCoderByParent.delete(sessionID)
           for (const [cid, item] of liveStates.entries()) {
@@ -1963,6 +2106,7 @@ export default Plugin.define({
           planApprovalOverride: parsePlanApproval(raw.planApproval),
           planPath: undefined,
           allowedFiles: undefined,
+          planSnapshot: undefined,
           updatedAt: Date.now(),
         }
         await saveSessionState(newSessionID, state)
@@ -2039,14 +2183,15 @@ export default Plugin.define({
               agent?: string
               parentID?: string
               directory?: string
-              model?: { providerID?: string; id?: string }
+              model?: { providerID?: string; id?: string; variant?: string }
             }
           | undefined
         agent = info?.agent
         parentID = info?.parentID
         directory = info?.directory
         if (info?.model?.providerID && info?.model?.id) {
-          model = `${info.model.providerID}/${info.model.id}`
+          const variant = typeof info.model.variant === "string" ? info.model.variant : ""
+          model = `${info.model.providerID}/${info.model.id}${variant ? `#${variant}` : ""}`
         }
 
         // Walk up parent chain (max 4 hops) to find the top-level main session
@@ -2230,45 +2375,148 @@ export default Plugin.define({
     }
 
     /**
-     * Two-tier primary Model A context watermark (150k / 220k tokens). Returns AT MOST ONE nudge per
-     * check (tier 2 wins if both thresholds are crossed), and only advances the stored level when a
-     * nudge is actually returned.
+     * Two-tier primary Model A context watermark (150k / 220k tokens) + one-shot cache-truncation
+     * alert. Returns AT MOST ONE nudge per check. At max tier with truncation already warned this
+     * short-circuits with 0 host RPCs; concurrent calls per root share one in-flight promise.
+     * Dropping back under 80k (e.g. compaction) re-arms both checks.
      */
     const maybeBuildContextWatermarkNudge = async (
       rootSessionID: string,
     ): Promise<string | undefined> => {
+      if ((contextWatermarkLevel.get(rootSessionID) ?? 0) >= 2 && cacheTruncationWarned.has(rootSessionID)) {
+        return undefined
+      }
+      const existing = contextWatermarkInFlight.get(rootSessionID)
+      if (existing) return existing
+      const task = (async (): Promise<string | undefined> => {
+        try {
+          const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
+          const msgs = Array.isArray(ctxResp)
+            ? ctxResp
+            : Array.isArray((ctxResp as any)?.data)
+              ? ((ctxResp as any).data as any[])
+              : []
+          let lastAssistant: any
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const role = msgs[i]?.type ?? msgs[i]?.role
+            if (role === "assistant") {
+              lastAssistant = msgs[i]
+              break
+            }
+          }
+          const tokens = lastAssistant?.tokens ?? lastAssistant?.metadata?.tokens
+          const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
+          const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
+          const total = inputTokens + cacheRead
+          if (
+            total < 80_000 &&
+            ((contextWatermarkLevel.get(rootSessionID) ?? 0) > 0 || cacheTruncationWarned.has(rootSessionID))
+          ) {
+            contextWatermarkLevel.set(rootSessionID, 0)
+            cacheTruncationWarned.delete(rootSessionID)
+          }
+          if (
+            detectCacheTruncation(inputTokens, cacheRead) &&
+            !cacheTruncationWarned.has(rootSessionID)
+          ) {
+            cacheTruncationWarned.add(rootSessionID)
+            return buildCacheTruncationNudge(config.language, inputTokens, cacheRead)
+          }
+          const level = contextWatermarkLevel.get(rootSessionID) ?? 0
+          if (total >= 220_000 && level < 2) {
+            contextWatermarkLevel.set(rootSessionID, 2)
+            return buildContextWatermarkNudge(config.language, 2, total)
+          }
+          if (total >= 150_000 && level < 1) {
+            contextWatermarkLevel.set(rootSessionID, 1)
+            return buildContextWatermarkNudge(config.language, 1, total)
+          }
+          return undefined
+        } catch {
+          return undefined
+        }
+      })()
+      contextWatermarkInFlight.set(rootSessionID, task)
       try {
-        const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
+        return await task
+      } finally {
+        if (contextWatermarkInFlight.get(rootSessionID) === task) {
+          contextWatermarkInFlight.delete(rootSessionID)
+        }
+      }
+    }
+
+    const extractAssistantText = (msg: any): string => {
+      if (!msg) return ""
+      const chunks: string[] = []
+      if (typeof msg.text === "string") chunks.push(msg.text)
+      const content = msg.content ?? msg.parts ?? msg.message?.content
+      if (typeof content === "string") chunks.push(content)
+      else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (typeof part === "string") chunks.push(part)
+          else if (part && typeof part.text === "string") chunks.push(part.text)
+        }
+      }
+      return chunks.join("\n")
+    }
+
+    /** Fetch the latest assistant text of a finished `coder-review` child and extract its verdict once. */
+    const resolveReviewVerdictForChild = async (childID: string): Promise<ReviewVerdict> => {
+      try {
+        const ctxResp = await ctx.session.context({ sessionID: childID })
         const msgs = Array.isArray(ctxResp)
           ? ctxResp
           : Array.isArray((ctxResp as any)?.data)
             ? ((ctxResp as any).data as any[])
             : []
-        let lastAssistant: any
         for (let i = msgs.length - 1; i >= 0; i--) {
-          const role = msgs[i]?.type ?? msgs[i]?.role
+          const role = msgs[i]?.type ?? msgs[i]?.role ?? msgs[i]?.message?.role
           if (role === "assistant") {
-            lastAssistant = msgs[i]
-            break
+            return extractReviewVerdict(extractAssistantText(msgs[i]))
           }
         }
-        const tokens = lastAssistant?.tokens ?? lastAssistant?.metadata?.tokens
-        const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
-        const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
-        const total = inputTokens + cacheRead
-        const level = contextWatermarkLevel.get(rootSessionID) ?? 0
-        if (total >= 220_000 && level < 2) {
-          contextWatermarkLevel.set(rootSessionID, 2)
-          return buildContextWatermarkNudge(config.language, 2, total)
-        }
-        if (total >= 150_000 && level < 1) {
-          contextWatermarkLevel.set(rootSessionID, 1)
-          return buildContextWatermarkNudge(config.language, 1, total)
-        }
-        return undefined
+        return "UNKNOWN"
       } catch {
-        return undefined
+        return "UNKNOWN"
       }
+    }
+
+    const markReviewRunTerminal = async (
+      audit: CoderAudit,
+      run: ReviewRunRecord,
+      status: "completed" | "failed" | "cancelled",
+    ): Promise<void> => {
+      if (run.status !== "running") return
+      run.status = status
+      run.completedAt = Date.now()
+      if (status === "completed") {
+        run.verdict = await resolveReviewVerdictForChild(run.childSessionID)
+      }
+      // Bump audit seq so Model A's next tool completion re-delivers the updated evidence.
+      audit.seq += 1
+    }
+
+    const finalizeCoderReviewRun = async (
+      childID: string,
+      status: "completed" | "failed" | "cancelled",
+    ): Promise<void> => {
+      const parentCoderID = reviewParentCoderByChild.get(childID)
+      if (!parentCoderID) return
+      const parentAudit = coderAudits.get(parentCoderID)
+      const run = parentAudit?.freshReviewRuns.get(childID)
+      if (!parentAudit || !run) return
+      // Later terminal success events retry verdict resolution when the first attempt saw no
+      // final assistant text yet (e.g. `session.idle` preceding `session.execution.succeeded`).
+      if (status === "completed" && run.status === "completed" && run.verdict === "UNKNOWN") {
+        const verdict = await resolveReviewVerdictForChild(childID)
+        if (verdict !== "UNKNOWN") {
+          run.verdict = verdict
+          parentAudit.seq += 1
+        }
+        return
+      }
+      await markReviewRunTerminal(parentAudit, run, status)
     }
 
     /**
@@ -2278,13 +2526,41 @@ export default Plugin.define({
      */
     const collectUndeliveredAudits = async (rootSessionID: string): Promise<string[]> => {
       const blocks: string[] = []
+      const pollNow = Date.now()
       for (const [childID, audit] of coderAudits.entries()) {
         if (audit.parentSessionID !== rootSessionID) continue
+        // Lazily resolve any still-running `coder-review` children (fallback for missed terminal events).
+        for (const run of audit.freshReviewRuns.values()) {
+          if (run.status !== "running") continue
+          const reviewPollKey = `review:${run.childSessionID}`
+          if (pollNow - (lastAuditPollAt.get(reviewPollKey) ?? 0) < 3000) continue
+          lastAuditPollAt.set(reviewPollKey, pollNow)
+          try {
+            const sResp = await ctx.session.get({ sessionID: run.childSessionID })
+            const info = ((sResp as any)?.data ?? sResp) as any
+            const doneRes = isSessionDoneFromInfo(info)
+            if (doneRes.done) {
+              const outcome = doneRes.outcome ?? "idle"
+              const status: "completed" | "failed" | "cancelled" =
+                outcome === "interrupted" || outcome === "cancelled"
+                  ? "cancelled"
+                  : outcome === "failed" || outcome === "error"
+                    ? "failed"
+                    : "completed"
+              await markReviewRunTerminal(audit, run, status)
+            }
+          } catch {
+            // Keep running for retry.
+          }
+        }
         if (audit.seq === 0 || audit.deliveredSeq === audit.seq) continue
         const live = liveStates.get(childID)
         let done = !live || live.status !== "running"
         if (!done) {
-          // The completion event may not have been processed yet: ask the host directly.
+          // The completion event may not have been processed yet: ask the host directly,
+          // at most once per 3s per child (terminal events flip live.status immediately).
+          if (pollNow - (lastAuditPollAt.get(childID) ?? 0) < 3000) continue
+          lastAuditPollAt.set(childID, pollNow)
           try {
             const sResp = await ctx.session.get({ sessionID: childID })
             const info = ((sResp as any)?.data ?? sResp) as any
@@ -2311,17 +2587,17 @@ export default Plugin.define({
       if (existing) return existing
 
       let parentSessionID: string | undefined
-      let planPath: string | undefined
-      let allowedFiles: string[] = []
-      let planVerifyCommands: string[] = []
+      let parentSnapshot: PlanSnapshot | undefined
       try {
         const meta = await resolveSessionMeta(coderSessionID)
         parentSessionID = meta.parentID
         if (parentSessionID) {
           const parentState = await getSessionState(parentSessionID)
-          planPath = parentState.planPath
-          allowedFiles = parentState.allowedFiles ?? []
-          planVerifyCommands = parentState.verifyCommands ?? []
+          if (parentState.planSnapshot) {
+            parentSnapshot = parentState.planSnapshot
+          } else if (parentState.planPath) {
+            parentSnapshot = readPlanSnapshot(parentState.planPath, statPathForWorkdir(ctx.location.directory))
+          }
           latestCoderByParent.set(parentSessionID, coderSessionID)
         }
       } catch {
@@ -2330,8 +2606,10 @@ export default Plugin.define({
 
       const audit: CoderAudit = {
         parentSessionID,
-        planPath,
-        allowedFiles,
+        planPath: parentSnapshot?.planPath,
+        planVersion: parentSnapshot?.version,
+        planParseStatus: parentSnapshot?.parseStatus,
+        allowedFiles: parentSnapshot ? [...parentSnapshot.allowedFiles] : [],
         readFiles: new Set(),
         editedFiles: new Set(),
         blockedEdits: [],
@@ -2346,11 +2624,16 @@ export default Plugin.define({
         lastVerifyExitCode: undefined,
         lastDiffSeq: 0,
         freshReviewsTotal: 0,
-        freshReviewsThisRound: 0,
+        freshReviewDispatchesThisRound: 0,
+        pendingFreshReviewSlots: 0,
+        freshReviewRuns: new Map(),
         selfReflectionNudgesThisRound: 0,
         verifyCommands: [],
-        planVerifyCommands,
+        planVerifyCommands: parentSnapshot ? [...parentSnapshot.verifyCommands] : [],
         planVerifyObserved: new Map(),
+        extraVerifyByCmd: new Map(),
+        inFlightShellEditSeqs: new Map(),
+        staleVerifyDrops: 0,
         stageBNudgedEditSeq: -1,
         deliveredSeq: -1,
         isParallelWave: false,
@@ -2375,7 +2658,19 @@ export default Plugin.define({
       const workdir = ctx.location.directory
       const editedDisplay = Array.from(audit.editedFiles).map((p) => displayPath(p, workdir))
       const hasEdits = audit.lastEditSeq > 0
-      const verifiedAfterLastEdit = audit.lastVerifySeq > 0 && audit.lastVerifySeq >= audit.lastEditSeq
+      const verifySummary = summarizeVerificationState({
+        lastEditSeq: audit.lastEditSeq,
+        lastVerifySeq: audit.lastVerifySeq,
+        lastVerifyStatus: audit.lastVerifyStatus,
+        planVerifyCommands: audit.planVerifyCommands,
+        planVerifyObserved: audit.planVerifyObserved,
+        extraVerifyByCmd: audit.extraVerifyByCmd,
+      })
+      const reviewSummary = summarizeFreshCoderReviews({
+        enabled: freshCoderReviewEnabled,
+        lastEditSeq: audit.lastEditSeq,
+        runs: audit.freshReviewRuns.values(),
+      })
       const diffCheckedAfterLastEdit = audit.lastDiffSeq > 0 && audit.lastDiffSeq >= audit.lastEditSeq
       const recentCmds = audit.verifyCommands
         .slice(-3)
@@ -2389,16 +2684,23 @@ export default Plugin.define({
         .join(" | ")
 
       let verifyStatus: string
-      if (!verifiedAfterLastEdit) {
-        verifyStatus = hasEdits
-          ? "NOT RUN — WARNING: no recognized build/test/lint command ran after the last edit; verify independently!"
-          : "NOT RUN (no edits yet)"
-      } else if (audit.lastVerifyStatus === "failed") {
-        verifyStatus = `FAILED (exit=${audit.lastVerifyExitCode ?? "?"}) — WARNING: the last verification command FAILED! (${recentCmds})`
-      } else if (audit.lastVerifyStatus === "unknown") {
-        verifyStatus = `UNKNOWN — exit code was not reported or was masked by a pipe (e.g. \`| tail\`); treat as unverified and re-run yourself. (${recentCmds})`
-      } else {
-        verifyStatus = `PASSED (${recentCmds})`
+      switch (verifySummary.status) {
+        case "none":
+          verifyStatus = hasEdits
+            ? "NOT RUN — WARNING: no recognized build/test/lint command ran after the last edit; verify independently!"
+            : "NOT RUN (no edits yet)"
+          break
+        case "failed":
+          verifyStatus = `FAILED — WARNING: at least one post-edit verification command FAILED! (${recentCmds})`
+          break
+        case "unknown":
+          verifyStatus = `UNKNOWN — exit code was not reported or was masked by a pipe (e.g. \`| tail\`); treat as unverified and re-run yourself. (${recentCmds})`
+          break
+        case "incomplete":
+          verifyStatus = `INCOMPLETE — plan Section 7 command(s) not run after last edit: ${verifySummary.missingPlanCommands.join(" ; ")} (${recentCmds})`
+          break
+        default:
+          verifyStatus = `PASSED (${recentCmds})`
       }
 
       const elapsedMs = Math.max(0, Date.now() - audit.startedAt)
@@ -2411,30 +2713,37 @@ export default Plugin.define({
         `- Post-edit build/test/lint run: ${verifyStatus}`,
       ]
       if (audit.planVerifyCommands.length > 0) {
-        const missing: string[] = []
-        const failed: string[] = []
-        for (const cmd of audit.planVerifyCommands) {
-          const outcome = audit.planVerifyObserved.get(cmd)
-          if (!outcome) missing.push(cmd)
-          else if (outcome !== "passed") failed.push(`${cmd} (${outcome.toUpperCase()})`)
-        }
+        const failedText = verifySummary.failedPlanCommands
+          .map((c) => `${c.cmd} (${c.status.toUpperCase()})`)
+          .join(" ; ")
         lines.push(
-          missing.length === 0 && failed.length === 0
+          verifySummary.missingPlanCommands.length === 0 &&
+            verifySummary.failedPlanCommands.length === 0
             ? `- Plan Section 7 commands after last edit: ALL ${audit.planVerifyCommands.length} ran & passed`
             : `- Plan Section 7 commands after last edit: ${
-                missing.length ? `NOT RUN: ${missing.join(" ; ")}` : ""
-              }${missing.length && failed.length ? " | " : ""}${failed.length ? `NOT PASSED: ${failed.join(" ; ")}` : ""}`,
+                verifySummary.missingPlanCommands.length
+                  ? `NOT RUN: ${verifySummary.missingPlanCommands.join(" ; ")}`
+                  : ""
+              }${
+                verifySummary.missingPlanCommands.length && failedText ? " | " : ""
+              }${failedText ? `NOT PASSED: ${failedText}` : ""}`,
+        )
+      }
+      if (verifySummary.failedExtraCommands.length > 0) {
+        lines.push(
+          `- Extra verification commands not passed: ${verifySummary.failedExtraCommands
+            .map((c) => `${c.cmd} (${c.status.toUpperCase()})`)
+            .join(" ; ")}`,
+        )
+      }
+      if (audit.staleVerifyDrops > 0) {
+        lines.push(
+          `- Stale verification results dropped (started before a newer edit): ${audit.staleVerifyDrops}`,
         )
       }
       lines.push(
         `- Post-edit git diff/status check: ${diffCheckedAfterLastEdit ? "YES" : "NO"}`,
-        `- Fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind-review run: ${
-          audit.freshReviewsThisRound > 0
-            ? `YES (${audit.freshReviewsThisRound}x this round, ${audit.freshReviewsTotal}x total)`
-            : freshCoderReviewEnabled
-              ? "NO (Coder skipped blind self-review)"
-              : "DISABLED"
-        }`,
+        `- Fresh zero-context \`${CODER_REVIEW_AGENT_ID}\` blind-review run: ${reviewSummary.summaryLine}`,
       )
       if (audit.blockedEdits.length > 0) {
         lines.push(`- Out-of-scope edits blocked by Scope Guard: ${audit.blockedEdits.join(", ")}`)
@@ -2477,34 +2786,47 @@ export default Plugin.define({
       state: ABSessionState,
     ): Promise<void> => {
       const eff = getEffectiveConfig(state)
+      // Settings only. No round counter/budget (round budget/counter come from the latest dispatch /
+      // prompt / ab_update_config note) so adding/resetting rounds never rewrites this cached entry.
+      const value = {
+        mode: "ab-mode",
+        effort: eff.effort,
+        modelA: eff.modelAEff,
+        modelB: eff.modelBEff,
+        exploreModel: eff.exploreModelEff || "inherit",
+        planReviewMode: eff.planReviewMode,
+        planReviewers: eff.planReviewers,
+        planReviewArchModel: eff.planReviewArchModelEff,
+        planReviewImplModel: eff.planReviewImplModelEff,
+        strictScope: eff.strictScope,
+        freshCoderReview: eff.freshCoderReview,
+        autoWatchdog: eff.autoWatchdog,
+        autoSaveDocs: eff.autoSaveDocs,
+        reviewMode: eff.reviewMode,
+        planApproval: eff.planApproval,
+      }
+      let serialized: string
+      try {
+        serialized = JSON.stringify(value)
+      } catch {
+        return
+      }
+      if (syncedInstructionHashBySession.get(sessionID) === serialized) return
       try {
         await ctx.session.instructions.entry.put({
           sessionID,
           key: INSTRUCTION_ENTRY_KEY,
-          // Settings only. Per-round counters (roundsUsed, coder sessionID, plan path) change on every
-          // dispatch and are delivered in the dispatch tool-result note instead, so this entry never
-          // goes stale and is only re-sent when the user actually changes a setting.
-          value: {
-            mode: "ab-mode",
-            effort: eff.effort,
-            modelA: eff.modelAEff,
-            modelB: eff.modelBEff,
-            exploreModel: eff.exploreModelEff || "inherit",
-            planReviewMode: eff.planReviewMode,
-            planReviewers: eff.planReviewers,
-            planReviewArchModel: eff.planReviewArchModelEff,
-            planReviewImplModel: eff.planReviewImplModelEff,
-            maxRounds: state.maxRounds,
-            strictScope: eff.strictScope,
-            freshCoderReview: eff.freshCoderReview,
-            autoWatchdog: eff.autoWatchdog,
-            autoSaveDocs: eff.autoSaveDocs,
-            reviewMode: eff.reviewMode,
-            planApproval: eff.planApproval,
-          },
+          value,
         })
+        // Record fingerprint ONLY after the host write resolves.
+        syncedInstructionHashBySession.set(sessionID, serialized)
+        if (syncedInstructionHashBySession.size > 500) {
+          const first = syncedInstructionHashBySession.keys().next().value
+          if (first && first !== sessionID) syncedInstructionHashBySession.delete(first)
+        }
       } catch {
-        // Non-fatal.
+        // Non-fatal: clear any stale fingerprint so a later call retries this payload.
+        syncedInstructionHashBySession.delete(sessionID)
       }
     }
 
@@ -3205,7 +3527,7 @@ export default Plugin.define({
             const ref = parseModelRef(eff.modelAEff) ?? parseModelRef(eff.modelA)
             if (ref) {
               try {
-                await ctx.session.switchModel({ sessionID, model: ref })
+                await switchSessionModel(sessionID, ref)
               } catch {
                 // Non-fatal.
               }
@@ -3315,7 +3637,7 @@ export default Plugin.define({
         const effAuto = getEffectiveConfig(state)
         const modelARef = parseModelRef(effAuto.modelAEff) ?? parseModelRef(effAuto.modelA)
         if (modelARef) {
-          await ctx.session.switchModel({ sessionID, model: modelARef })
+          await switchSessionModel(sessionID, modelARef)
         }
         await syncSessionInstruction(sessionID, state)
 
@@ -3386,10 +3708,16 @@ export default Plugin.define({
                 : `[ab-mode] 本会话已关闭 ${CODER_REVIEW_AGENT_ID} 盲自审。请完成 Stage A 验证与自查后直接向 Architect 汇报。`
             return
           }
-          if (audit.freshReviewsThisRound >= MAX_FRESH_CODER_REVIEWS_PER_ROUND) {
+          if (
+            audit.freshReviewDispatchesThisRound + audit.pendingFreshReviewSlots >=
+            MAX_FRESH_CODER_REVIEWS_PER_ROUND
+          ) {
             event.effect = "deny"
             event.message = `[ab-mode] 本轮已达到 ${CODER_REVIEW_AGENT_ID} 盲审上限（${MAX_FRESH_CODER_REVIEWS_PER_ROUND} 次）。请确认验证通过后直接向 Architect 汇报。`
+            return
           }
+          // Reserve a pending slot so parallel concurrent dispatches cannot bypass the per-round cap.
+          audit.pendingFreshReviewSlots += 1
           return
         }
 
@@ -3447,7 +3775,24 @@ export default Plugin.define({
           const effStrict = rootState
             ? getEffectiveConfig(rootState).strictScope
             : config.strictScope
-          if (!effStrict || audit.allowedFiles.length === 0) return
+          if (!effStrict) return
+          if (audit.planParseStatus === "read_error") {
+            event.effect = "deny"
+            const planShown = audit.planPath ?? "(unknown plan path)"
+            event.message =
+              config.language === "en"
+                ? `[ab-mode SCOPE GUARD] The active plan file is unreadable (${planShown}, parseStatus=read_error). Under strictScope, edits are denied until the plan file exists and can be parsed. Ask Architect to fix/recreate the plan file first.`
+                : `[ab-mode SCOPE GUARD] 当前计划文件无法读取（${planShown}，parseStatus=read_error）。严格白名单模式下已拒绝写入：请先让 Architect 修复或重新生成可读的计划文件后再继续编码。`
+            void upsertLiveActivity(event.sessionID, {
+              event: {
+                time: Date.now(),
+                kind: "warn",
+                label: `Scope Guard 拦截: 计划文件不可读 (${planShown})`,
+              },
+            })
+            return
+          }
+          if (audit.allowedFiles.length === 0) return
 
           const workdir = ctx.location.directory
           const disallowed = event.resources.filter(
@@ -3572,6 +3917,7 @@ export default Plugin.define({
                 lastVerifyStatus: cAudit.lastVerifyStatus,
                 planVerifyCommands: cAudit.planVerifyCommands,
                 planVerifyObserved: cAudit.planVerifyObserved,
+                extraVerifyByCmd: cAudit.extraVerifyByCmd,
                 isParallelWave: cAudit.isParallelWave,
               })
               if (verifiedClean) {
@@ -3666,6 +4012,18 @@ export default Plugin.define({
               if (!prevCmd || isLongBuildCommand(shellCmd) || !isLongBuildCommand(prevCmd)) {
                 activeShellCommands.set(sessionID, shellCmd)
               }
+              if (meta.agent === CODER_AGENT_ID) {
+                // Launch-bound verification: record the `lastEditSeq` this shell started on (FIFO
+                // per normalized command) so a late result from before a newer edit is dropped.
+                const audit = await getOrInitCoderAudit(sessionID)
+                const cmdKey = normalizeVerifySegment(shellCmd)
+                if (cmdKey) {
+                  const queue = audit.inFlightShellEditSeqs.get(cmdKey) ?? []
+                  queue.push(audit.lastEditSeq)
+                  if (queue.length > 16) queue.shift()
+                  audit.inFlightShellEditSeqs.set(cmdKey, queue)
+                }
+              }
             }
           }
           void upsertLiveActivity(sessionID, {
@@ -3728,14 +4086,35 @@ export default Plugin.define({
         const promptText = String(event?.input?.prompt ?? "")
         const detectedPlan = extractPlanPathFromText(promptText, ctx.location.directory)
         const activePlan = detectedPlan ?? state.planPath
+        let dispatchSnap: PlanSnapshot | undefined
         if (activePlan) {
-          state.planPath = activePlan
-          const parsedAllowed = parseAllowedFilesFromPlan(activePlan, ctx.location.directory)
-          if (parsedAllowed.length > 0) state.allowedFiles = parsedAllowed
-          const parsedVerify = parseVerifyCommandsFromPlan(activePlan)
-          if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
+          dispatchSnap = readPlanSnapshot(activePlan, statPathForWorkdir(ctx.location.directory))
+          state.planPath = dispatchSnap.planPath
+          state.allowedFiles = [...dispatchSnap.allowedFiles]
+          state.verifyCommands = [...dispatchSnap.verifyCommands]
+          state.planSnapshot = dispatchSnap
           // Storage only — the `ab-mode-state` instruction entry is NOT rewritten here (KV cache stays intact).
           await saveSessionState(sessionID, state)
+        }
+        if (dispatchSnap) {
+          // Per-call snapshot handoff: WeakMap on event.input (host preserves identity) + optional callID map.
+          // NEVER share by waveKey/messageID: parallel coders in the same turn share the messageID.
+          const inputObj =
+            event?.input && typeof event.input === "object" ? (event.input as object) : undefined
+          if (inputObj) dispatchPlanSnapshotByInput.set(inputObj, dispatchSnap)
+          const callID =
+            typeof event?.callID === "string" && event.callID
+              ? event.callID
+              : typeof event?.callId === "string" && event.callId
+                ? event.callId
+                : undefined
+          if (callID) {
+            dispatchPlanSnapshotByCallID.set(callID, dispatchSnap)
+            if (dispatchPlanSnapshotByCallID.size > 500) {
+              const first = dispatchPlanSnapshotByCallID.keys().next().value
+              if (first && first !== callID) dispatchPlanSnapshotByCallID.delete(first)
+            }
+          }
         }
 
         if (!event.input.model) {
@@ -3747,11 +4126,12 @@ export default Plugin.define({
         const targetChildID = event.input.sessionID
         if (targetChildID && coderAudits.has(targetChildID)) {
           const audit = coderAudits.get(targetChildID)!
-          audit.freshReviewsThisRound = 0
+          audit.freshReviewDispatchesThisRound = 0
+          audit.pendingFreshReviewSlots = 0
           audit.selfReflectionNudgesThisRound = 0
-          audit.planPath = state.planPath
-          if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
-          if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
+          audit.inFlightShellEditSeqs.clear()
+          if (dispatchSnap) applyPlanSnapshotToAudit(audit, dispatchSnap)
+          else if (state.planSnapshot) applyPlanSnapshotToAudit(audit, state.planSnapshot)
         }
       } catch {
         // Safe fallback.
@@ -3833,6 +4213,36 @@ export default Plugin.define({
           }
         }
 
+        // (0.45) Noisy-output guards for primary Model A (trailing result notes only -> 0 KV cache break)
+        if (
+          !hookMeta.parentID &&
+          isPrimaryABAgent(hookMeta.agent) &&
+          event?.status === "completed" &&
+          event?.result
+        ) {
+          const outLen = collectResultText(event.result).length
+          if (toolName === "read") {
+            const rawPath =
+              event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
+            if (typeof rawPath === "string" && isNoisyBinaryOrGeneratedReadPath(rawPath)) {
+              const count = (noisyReadCountBySession.get(sessionID) ?? 0) + 1
+              noisyReadCountBySession.set(sessionID, count)
+              if (!noisyReadNudged.has(sessionID) && (outLen >= 20_000 || count >= 2)) {
+                noisyReadNudged.add(sessionID)
+                appendResultNote(event.result, buildNoisyReadNudge(config.language, rawPath))
+              }
+            }
+          }
+          if (
+            (toolName === "execute" || toolName === "shell" || toolName === "bash") &&
+            outLen >= 20_000 &&
+            !hugeExecuteNudged.has(sessionID)
+          ) {
+            hugeExecuteNudged.add(sessionID)
+            appendResultNote(event.result, buildHugeExecuteNudge(config.language, outLen))
+          }
+        }
+
         // (0.5) Auto-track the active plan doc whenever Model A writes/edits a plan file under
         //       `.opencode/docs/plans/` (or legacy plan dirs), so session state & Coder Audit know it immediately.
         if (
@@ -3844,13 +4254,19 @@ export default Plugin.define({
           const rawP = event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
           if (typeof rawP === "string" && isPlanDocPath(rawP, workdir, PLAN_DIR)) {
             const absPlan = canonicalPath(rawP, workdir)
+            const snap = readPlanSnapshot(absPlan, statPathForWorkdir(workdir))
             const state = await getSessionState(sessionID)
-            state.planPath = absPlan
-            const parsedAllowed = parseAllowedFilesFromPlan(absPlan, workdir)
-            if (parsedAllowed.length > 0) state.allowedFiles = parsedAllowed
-            const parsedVerify = parseVerifyCommandsFromPlan(absPlan)
-            if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
+            state.planPath = snap.planPath
+            state.allowedFiles = [...snap.allowedFiles]
+            state.verifyCommands = [...snap.verifyCommands]
+            state.planSnapshot = snap
             await saveSessionState(sessionID, state)
+            // Live-sync the edited plan snapshot to any existing coder audit on that same plan.
+            for (const audit of coderAudits.values()) {
+              if (audit.parentSessionID === sessionID && audit.planPath === absPlan) {
+                applyPlanSnapshotToAudit(audit, snap)
+              }
+            }
             resetPrimaryExploreTurns(sessionID)
             const planNudgeKey = `${sessionID}:${absPlan}`
             if (toolName === "write" && event?.result && !planSelfCheckNudged.has(planNudgeKey)) {
@@ -3863,8 +4279,39 @@ export default Plugin.define({
         // (a) Architect / Coder dispatched a tracked subagent
         if (toolName === "subagent" && TRACKED_SUBAGENTS.has(String(event?.input?.agent ?? ""))) {
           const targetAgent = String(event.input.agent)
+          // Consume the per-call plan snapshot recorded in execute.before (deleted on ALL exits).
+          const inputObj =
+            event?.input && typeof event.input === "object" ? (event.input as object) : undefined
+          let dispatchSnap: PlanSnapshot | undefined
+          if (inputObj) {
+            dispatchSnap = dispatchPlanSnapshotByInput.get(inputObj)
+            if (dispatchSnap) dispatchPlanSnapshotByInput.delete(inputObj)
+          }
+          const dispatchCallID =
+            typeof event?.callID === "string" && event.callID
+              ? event.callID
+              : typeof event?.callId === "string" && event.callId
+                ? event.callId
+                : undefined
+          if (dispatchCallID) {
+            const byCall = dispatchPlanSnapshotByCallID.get(dispatchCallID)
+            if (byCall) {
+              dispatchPlanSnapshotByCallID.delete(dispatchCallID)
+              if (!dispatchSnap) dispatchSnap = byCall
+            }
+          }
+          const settleCoderReviewPendingSlot = async (): Promise<void> => {
+            if (targetAgent !== CODER_REVIEW_AGENT_ID) return
+            let audit = coderAudits.get(sessionID)
+            if (!audit) {
+              if (!(await isCoderSession(sessionID))) return
+              audit = await getOrInitCoderAudit(sessionID)
+            }
+            audit.pendingFreshReviewSlots = Math.max(0, audit.pendingFreshReviewSlots - 1)
+          }
 
           if (event?.status !== "completed") {
+            await settleCoderReviewPendingSlot()
             // Graceful fallback when OpenCode host has default `experimental.subagent_depth = 1`
             // and Coder tries to spawn nested `coder-review` (depth 2):
             const errText = JSON.stringify(event?.error ?? event?.result ?? "")
@@ -3887,6 +4334,15 @@ export default Plugin.define({
               ? event.input.description.trim().slice(0, 48)
               : ""
           if (targetAgent === CODER_AGENT_ID) {
+            // Fallback when host cloned event.input between hooks: parse the prompt's plan directly
+            // (never trust mutable parent state when the prompt specifies a plan).
+            if (!dispatchSnap) {
+              const promptText = String(event?.input?.prompt ?? "")
+              const detectedPlan = extractPlanPathFromText(promptText, workdir)
+              if (detectedPlan) {
+                dispatchSnap = readPlanSnapshot(detectedPlan, statPathForWorkdir(workdir))
+              }
+            }
             const state = await getSessionState(sessionID)
             const waveKey: string | undefined = event?.messageID ?? event?.context?.messageID
             const now = Date.now()
@@ -3902,9 +4358,10 @@ export default Plugin.define({
               latestCoderByParent.set(sessionID, childSessionID)
               const audit = await getOrInitCoderAudit(childSessionID)
               audit.parentSessionID = sessionID
-              audit.planPath = state.planPath
-              audit.freshReviewsThisRound = 0
+              audit.freshReviewDispatchesThisRound = 0
+              audit.pendingFreshReviewSlots = 0
               audit.selfReflectionNudgesThisRound = 0
+              audit.inFlightShellEditSeqs.clear()
               audit.waveRound = state.roundsUsed
               audit.isParallelWave = parallelSameWave
               if (parallelSameWave) {
@@ -3918,8 +4375,8 @@ export default Plugin.define({
                   }
                 }
               }
-              if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
-              if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
+              if (dispatchSnap) applyPlanSnapshotToAudit(audit, dispatchSnap)
+              else if (state.planSnapshot) applyPlanSnapshotToAudit(audit, state.planSnapshot)
               void upsertLiveActivity(childSessionID, {
                 agent: CODER_AGENT_ID,
                 taskLabel,
@@ -3944,9 +4401,10 @@ export default Plugin.define({
 
             const remaining = Math.max(0, state.maxRounds - state.roundsUsed)
             const effState = getEffectiveConfig(state)
+            const allowedForNote = dispatchSnap?.allowedFiles ?? state.allowedFiles ?? []
             const scopeSummary =
-              effState.strictScope && state.allowedFiles?.length
-                ? ` | Scope Guard: ${state.allowedFiles.length} allowed files`
+              effState.strictScope && allowedForNote.length
+                ? ` | Scope Guard: ${allowedForNote.length} allowed files`
                 : ""
             const waveTag = parallelSameWave ? " (parallel in same round)" : ""
             const note = `[ab-mode] Coder Round ${state.roundsUsed}/${state.maxRounds}${waveTag} dispatched${
@@ -3996,7 +4454,29 @@ export default Plugin.define({
             const audit = await getOrInitCoderAudit(sessionID)
             audit.seq += 1
             audit.freshReviewsTotal += 1
-            audit.freshReviewsThisRound += 1
+            audit.freshReviewDispatchesThisRound += 1
+            audit.pendingFreshReviewSlots = Math.max(0, audit.pendingFreshReviewSlots - 1)
+            if (childSessionID) {
+              reviewParentCoderByChild.set(childSessionID, sessionID)
+              audit.freshReviewRuns.set(childSessionID, {
+                childSessionID,
+                agent: CODER_REVIEW_AGENT_ID,
+                targetEditSeq: audit.lastEditSeq,
+                status: "running",
+                startedAt: Date.now(),
+              })
+              if (reviewParentCoderByChild.size > 500) {
+                const first = reviewParentCoderByChild.keys().next().value
+                if (first && first !== childSessionID) reviewParentCoderByChild.delete(first)
+              }
+              if (audit.freshReviewRuns.size > 200) {
+                const first = audit.freshReviewRuns.keys().next().value
+                if (first && first !== childSessionID) audit.freshReviewRuns.delete(first)
+              }
+            }
+          } else if (targetAgent === CODER_REVIEW_AGENT_ID) {
+            // Missing childSessionID / not yet registered: still release the pending slot.
+            await settleCoderReviewPendingSlot()
           }
           return
         }
@@ -4154,6 +4634,7 @@ export default Plugin.define({
           audit.lastEditSeq = audit.seq
           audit.lastVerifyStatus = "none"
           audit.planVerifyObserved.clear()
+          audit.extraVerifyByCmd.clear()
           const touched: string[] = []
           if (typeof event?.input?.path === "string") touched.push(event.input.path)
           const metaFiles = event?.result?.metadata?.files
@@ -4188,7 +4669,12 @@ export default Plugin.define({
         if (toolName === "shell" || toolName === "bash") {
           const cmd = String(event?.input?.command ?? "").trim()
           if (!cmd) return
-          if (!toolFailed && GIT_DIFF_CMD_RE.test(cmd)) {
+          const cmdKey = normalizeVerifySegment(cmd)
+          const queue = cmdKey ? audit.inFlightShellEditSeqs.get(cmdKey) : undefined
+          const startedEditSeq = queue && queue.length > 0 ? queue.shift()! : audit.lastEditSeq
+          if (cmdKey && queue && queue.length === 0) audit.inFlightShellEditSeqs.delete(cmdKey)
+          const staleResult = startedEditSeq < audit.lastEditSeq
+          if (!staleResult && !toolFailed && GIT_DIFF_CMD_RE.test(cmd)) {
             audit.lastDiffSeq = audit.seq
           }
           // Only real build/test/lint tools or the plan's own Section 7 commands count as verification
@@ -4199,39 +4685,53 @@ export default Plugin.define({
               repoRoot: workdir,
             })
           ) {
-            const exitCode = extractShellExitCode(event.result)
-            // Exit codes hidden by a pipe (`pytest | tail -3`) or `|| true` no longer count as a pass;
-            // failure signatures in the output always win.
-            const status = classifyVerifyRun({
-              command: cmd,
-              exitCode,
-              toolFailed,
-              output: collectResultText(event.result),
-            })
-            audit.lastVerifySeq = audit.seq
-            audit.lastVerifyStatus = status
-            audit.lastVerifyExitCode = exitCode
-            const shortCmd = cmd.length > 90 ? `${cmd.slice(0, 90)}…` : cmd
-            audit.verifyCommands.push({ cmd: shortCmd, status, exitCode })
-            if (audit.verifyCommands.length > 5) audit.verifyCommands.shift()
-            const matchedPlanCmds = matchPlanVerifyCommands(cmd, audit.planVerifyCommands, {
-              workdir: event?.input?.workdir,
-              repoRoot: workdir,
-            })
-            for (const planCmd of matchedPlanCmds) audit.planVerifyObserved.set(planCmd, status)
+            if (staleResult) {
+              // This run started before a newer edit landed: its result must never overwrite newer state.
+              audit.staleVerifyDrops += 1
+              appendResultNote(
+                event.result,
+                `[ab-mode STAGE A] 该验证命令在更晚一次编辑之前就已启动（started@edit#${startedEditSeq} < lastEdit#${audit.lastEditSeq}），结果已过期并被丢弃。请基于当前代码重新运行验证。`,
+              )
+            } else {
+              const exitCode = extractShellExitCode(event.result)
+              // Exit codes hidden by a pipe (`pytest | tail -3`) or `|| true` no longer count as a pass;
+              // failure signatures in the output always win.
+              const status = classifyVerifyRun({
+                command: cmd,
+                exitCode,
+                toolFailed,
+                output: collectResultText(event.result),
+              })
+              audit.lastVerifySeq = audit.seq
+              audit.lastVerifyStatus = status
+              audit.lastVerifyExitCode = exitCode
+              const shortCmd = cmd.length > 90 ? `${cmd.slice(0, 90)}…` : cmd
+              audit.verifyCommands.push({ cmd: shortCmd, status, exitCode })
+              if (audit.verifyCommands.length > 5) audit.verifyCommands.shift()
+              const matchedPlanCmds = matchPlanVerifyCommands(cmd, audit.planVerifyCommands, {
+                workdir: event?.input?.workdir,
+                repoRoot: workdir,
+              })
+              if (matchedPlanCmds.length > 0) {
+                for (const planCmd of matchedPlanCmds) audit.planVerifyObserved.set(planCmd, status)
+              } else if (cmdKey) {
+                // Non-plan verification command: rerunning the same command replaces its old outcome.
+                audit.extraVerifyByCmd.set(cmdKey, status)
+              }
 
-            if (status === "failed") {
-              appendResultNote(
-                event.result,
-                `[ab-mode STAGE A] 上述验证命令失败（exit=${exitCode ?? "?"}，或输出中检测到失败标记）。请先修复根因并重跑直到真正通过，再进入自我反思与独立 review。`,
-              )
-              return
-            }
-            if (status === "unknown" && exitCode === 0) {
-              appendResultNote(
-                event.result,
-                "[ab-mode STAGE A] 该验证命令的退出码被管道掩盖（如 `| tail`），插件无法确认是否通过。请用 `set -o pipefail; <cmd> | tail -n 40` 重跑一次。",
-              )
+              if (status === "failed") {
+                appendResultNote(
+                  event.result,
+                  `[ab-mode STAGE A] 上述验证命令失败（exit=${exitCode ?? "?"}，或输出中检测到失败标记）。请先修复根因并重跑直到真正通过，再进入自我反思与独立 review。`,
+                )
+                return
+              }
+              if (status === "unknown" && exitCode === 0) {
+                appendResultNote(
+                  event.result,
+                  "[ab-mode STAGE A] 该验证命令的退出码被管道掩盖（如 `| tail`），插件无法确认是否通过。请用 `set -o pipefail; <cmd> | tail -n 40` 重跑一次。",
+                )
+              }
             }
           }
 
@@ -4243,6 +4743,19 @@ export default Plugin.define({
           const effFreshForCoder = rootStateForCoder
             ? getEffectiveConfig(rootStateForCoder).freshCoderReview
             : config.freshCoderReview
+          const verifySummaryForCoder = summarizeVerificationState({
+            lastEditSeq: audit.lastEditSeq,
+            lastVerifySeq: audit.lastVerifySeq,
+            lastVerifyStatus: audit.lastVerifyStatus,
+            planVerifyCommands: audit.planVerifyCommands,
+            planVerifyObserved: audit.planVerifyObserved,
+            extraVerifyByCmd: audit.extraVerifyByCmd,
+          })
+          const reviewSummaryForCoder = summarizeFreshCoderReviews({
+            enabled: effFreshForCoder,
+            lastEditSeq: audit.lastEditSeq,
+            runs: audit.freshReviewRuns.values(),
+          })
           if (
             shouldTriggerCoderSelfReflection({
               editedCount: audit.editedFiles.size,
@@ -4252,8 +4765,11 @@ export default Plugin.define({
               lastDiffSeq: audit.lastDiffSeq,
               stageBNudgedEditSeq: audit.stageBNudgedEditSeq,
               freshCoderReview: effFreshForCoder,
-              freshReviewsThisRound: audit.freshReviewsThisRound,
+              freshReviewsThisRound: audit.freshReviewDispatchesThisRound,
               selfReflectionNudgesThisRound: audit.selfReflectionNudgesThisRound,
+              aggregateVerifyStatus: verifySummaryForCoder.status,
+              hasActiveOrCompletedReviewForLatestEdit:
+                reviewSummaryForCoder.hasActiveOrCompletedForLatestEdit,
             })
           ) {
             audit.stageBNudgedEditSeq = audit.lastEditSeq
@@ -4287,6 +4803,28 @@ export default Plugin.define({
       }
     })
 
+    // 6.5 Compaction re-arms the watermark & cache-truncation checks immediately (even at max tier).
+    const resetWatermarkState = (sessionID: string): void => {
+      contextWatermarkLevel.delete(sessionID)
+      cacheTruncationWarned.delete(sessionID)
+      contextWatermarkInFlight.delete(sessionID)
+      const cachedMeta = sessionMetaCache.get(sessionID)
+      const rootID = cachedMeta?.rootSessionID
+      if (rootID && rootID !== sessionID) {
+        contextWatermarkLevel.delete(rootID)
+        cacheTruncationWarned.delete(rootID)
+        contextWatermarkInFlight.delete(rootID)
+      }
+    }
+    await ctx.session.hook("compaction", async (event: any) => {
+      try {
+        const sid: string | undefined = event?.sessionID
+        if (typeof sid === "string" && sid) resetWatermarkState(sid)
+      } catch {
+        // Non-fatal.
+      }
+    })
+
     // 7. Subscribe to server events:
     //    - `session.agent.selected`: auto-switch model to Model A when entering `architect`
     //    - `session.execution.*` / `session.idle` / `job.*`: mark subagent live status idle/error on completion
@@ -4301,18 +4839,91 @@ export default Plugin.define({
             const data = (event as any).data as Record<string, any> | undefined
             if (!data) continue
 
+            if (evType === "session.compacted") {
+              const sid = (data.sessionID ?? data.rootSessionID) as string | undefined
+              if (typeof sid === "string" && sid) resetWatermarkState(sid)
+              if (
+                typeof data.rootSessionID === "string" &&
+                data.rootSessionID &&
+                data.rootSessionID !== sid
+              ) {
+                resetWatermarkState(data.rootSessionID)
+              }
+              continue
+            }
+
             if (evType === "session.agent.selected") {
               const sid = data.sessionID as string | undefined
               if (!sid) continue
               const selMeta = await resolveSessionMeta(sid)
               if (!isOwnedByThisLocation(selMeta)) continue
               refreshConfigFromDisk()
-              if (isPrimaryABAgent(data.agent)) {
+              // Refresh via a fresh host read whenever the event omits agent/model so the 60s meta
+              // cache never serves a stale agent across Tab switches.
+              let selectedAgent: string | undefined =
+                typeof data.agent === "string" ? data.agent : undefined
+              let currentModel: unknown = data.model
+              if (selectedAgent === undefined || currentModel === undefined) {
+                try {
+                  const sResp = await ctx.session.get({ sessionID: sid })
+                  const info = ((sResp as any)?.data ?? sResp) as any
+                  if (selectedAgent === undefined && typeof info?.agent === "string") {
+                    selectedAgent = info.agent
+                  }
+                  if (currentModel === undefined) currentModel = info?.model
+                } catch {
+                  // Fall back to cached meta below.
+                }
+              }
+              if (selectedAgent === undefined) selectedAgent = selMeta.agent
+              const cachedMeta = sessionMetaCache.get(sid)
+              sessionMetaCache.set(sid, {
+                ...(cachedMeta ?? {
+                  parentID: selMeta.parentID,
+                  rootSessionID: selMeta.rootSessionID,
+                  directory: selMeta.directory,
+                  model: selMeta.model,
+                }),
+                agent: selectedAgent,
+                fetchedAt: Date.now(),
+              })
+              if (isPrimaryABAgent(selectedAgent)) {
                 const state = await getSessionState(sid)
                 const effSel = getEffectiveConfig(state)
                 const targetRef = parseModelRef(effSel.modelAEff) ?? parseModelRef(effSel.modelA)
                 if (targetRef) {
-                  await ctx.session.switchModel({ sessionID: sid, model: targetRef })
+                  // Prefer event-provided model, else the fresh session.get above; skip switchModel
+                  // ONLY on exact providerID + id + (variant ?? "") match.
+                  if (!modelRefMatches(currentModel, targetRef)) {
+                    try {
+                      await switchSessionModel(sid, targetRef)
+                    } catch {
+                      // Non-fatal.
+                    }
+                  } else {
+                    const cached = sessionMetaCache.get(sid)
+                    if (cached) {
+                      sessionMetaCache.set(sid, {
+                        ...cached,
+                        model:
+                          typeof currentModel === "string"
+                            ? currentModel
+                            : currentModel && typeof currentModel === "object"
+                              ? modelRefToString({
+                                  providerID: String(
+                                    (currentModel as any).providerID ?? targetRef.providerID,
+                                  ),
+                                  id: String((currentModel as any).id ?? targetRef.id),
+                                  variant:
+                                    typeof (currentModel as any).variant === "string"
+                                      ? (currentModel as any).variant
+                                      : undefined,
+                                })
+                              : modelRefToString(targetRef),
+                        fetchedAt: Date.now(),
+                      })
+                    }
+                  }
                 }
                 await syncSessionInstruction(sid, state)
               } else {
@@ -4324,6 +4935,7 @@ export default Plugin.define({
                 } catch {
                   // Ignore.
                 }
+                syncedInstructionHashBySession.delete(sid)
               }
               continue
             }
@@ -4341,6 +4953,16 @@ export default Plugin.define({
               evType === "session.execution.interrupted" ||
               (evType === "experimental.job.updated" &&
                 (data.status === "failed" || data.status === "cancelled"))
+
+            // Resolve terminal `coder-review` runs & verdicts before live-state fallback handling.
+            if (isTerminalSuccess) {
+              await finalizeCoderReviewRun(targetSid, "completed")
+            } else if (isTerminalError) {
+              const cancelled =
+                evType === "session.execution.interrupted" ||
+                (evType === "experimental.job.updated" && data.status === "cancelled")
+              await finalizeCoderReviewRun(targetSid, cancelled ? "cancelled" : "failed")
+            }
 
             // Completion-event fallback: emit a full schema-valid terminal state even if the child
             // is missing from memory (server restart / plugin reload), so the TUI never stays stuck.
@@ -4510,6 +5132,14 @@ export default Plugin.define({
     const pruneStaleLiveStates = (now: number) => {
       if (architectContextNudged.size > 500) architectContextNudged.clear()
       if (contextWatermarkLevel.size > 500) contextWatermarkLevel.clear()
+      if (contextWatermarkInFlight.size > 500) contextWatermarkInFlight.clear()
+      if (cacheTruncationWarned.size > 500) cacheTruncationWarned.clear()
+      if (noisyReadNudged.size > 500) noisyReadNudged.clear()
+      if (noisyReadCountBySession.size > 500) noisyReadCountBySession.clear()
+      if (hugeExecuteNudged.size > 500) hugeExecuteNudged.clear()
+      if (syncedInstructionHashBySession.size > 500) syncedInstructionHashBySession.clear()
+      if (lastAuditPollAt.size > 500) lastAuditPollAt.clear()
+      if (reviewParentCoderByChild.size > 500) reviewParentCoderByChild.clear()
       if (primaryToolCallCount.size > 500) primaryToolCallCount.clear()
       if (primaryExploreState.size > 500) primaryExploreState.clear()
       if (planSelfCheckNudged.size > 500) planSelfCheckNudged.clear()
@@ -4746,6 +5376,7 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
             planApprovalOverride: parsed.planApproval,
             planPath: undefined,
             allowedFiles: undefined,
+            planSnapshot: undefined,
             updatedAt: Date.now(),
           }
           const eff = getEffectiveConfig(state)
@@ -4775,12 +5406,27 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
           }
 
           latestCoderByParent.delete(targetSessionID)
+          // Same-session `/ab` task reset: clear all per-task reminder/watermark state for this session.
+          contextWatermarkLevel.delete(targetSessionID)
+          contextWatermarkInFlight.delete(targetSessionID)
+          cacheTruncationWarned.delete(targetSessionID)
+          primaryToolCallCount.delete(targetSessionID)
+          primaryExploreState.delete(targetSessionID)
+          hugeReadNudged.delete(targetSessionID)
+          architectContextNudged.delete(targetSessionID)
+          for (const key of Array.from(planSelfCheckNudged)) {
+            if (key.startsWith(`${targetSessionID}:`)) planSelfCheckNudged.delete(key)
+          }
+          noisyReadNudged.delete(targetSessionID)
+          noisyReadCountBySession.delete(targetSessionID)
+          hugeExecuteNudged.delete(targetSessionID)
+          lastAuditPollAt.delete(targetSessionID)
           await saveSessionState(targetSessionID, state)
 
           if (!parsed.openInNewTab) {
             await ctx.session.switchAgent({ sessionID: targetSessionID, agent: targetAgent })
             if (modelARef) {
-              await ctx.session.switchModel({ sessionID: targetSessionID, model: modelARef })
+              await switchSessionModel(targetSessionID, modelARef)
             }
           }
           await syncSessionInstruction(targetSessionID, state)

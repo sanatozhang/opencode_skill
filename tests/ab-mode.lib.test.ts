@@ -1321,3 +1321,454 @@ test("buildPrimaryExploreOutsourceNudge & buildContextWatermarkNudge: bilingual 
   assert.ok(t2En.includes("/ab --new"))
   assert.notEqual(t1En, t2En)
 })
+
+// ---- Phase 1: Plan snapshots, review runs, verification summary, noise guards ----
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import {
+  detectCacheTruncation,
+  extractReviewVerdict,
+  isNoisyBinaryOrGeneratedReadPath,
+  parsePlanSnapshot,
+  readPlanSnapshot,
+  shouldTriggerCoderSelfReflection as shouldTriggerReflection,
+  summarizeFreshCoderReviews,
+  summarizeVerificationState,
+  buildNoisyReadNudge,
+  buildHugeExecuteNudge,
+  buildCacheTruncationNudge,
+  type ReviewRunRecord,
+} from "../plugins/ab-mode/lib.ts"
+
+const SNAPSHOT_PLAN = `# Phase 1 Plan
+
+## 3. Allowed Files
+- \`src/a.ts\` (Modify) — logic
+- \`tests/a.test.ts\` (Create)
+
+## 7. Verification Commands
+- \`npm test -- a.test.ts\`
+- \`npx tsc --noEmit\`
+`
+
+test("parsePlanSnapshot: valid plan, stable content hash, missing sections, read_error", () => {
+  const a = parsePlanSnapshot(".opencode/docs/plans/p1.md", SNAPSHOT_PLAN)
+  const b = parsePlanSnapshot(".opencode/docs/plans/p1.md", SNAPSHOT_PLAN)
+  assert.equal(a.parseStatus, "ok")
+  assert.equal(a.version.length, 12)
+  assert.match(a.version, /^[0-9a-f]{12}$/)
+  assert.equal(a.version, b.version)
+  assert.equal(a.allowedSectionFound, true)
+  assert.equal(a.verifySectionFound, true)
+  assert.deepEqual(a.allowedFiles.sort(), ["src/a.ts", "tests/a.test.ts"])
+  assert.deepEqual(a.verifyCommands, ["npm test -- a.test.ts", "npx tsc --noEmit"])
+  assert.notEqual(parsePlanSnapshot(".opencode/docs/plans/p1.md", `${SNAPSHOT_PLAN}\n`).version, a.version)
+
+  const missing = parsePlanSnapshot(".opencode/docs/plans/p1.md", "# Empty plan\n\n## Notes\n- no sections\n")
+  assert.equal(missing.parseStatus, "missing_sections")
+  assert.equal(missing.allowedSectionFound, false)
+  assert.equal(missing.verifySectionFound, false)
+  assert.deepEqual(missing.allowedFiles, [])
+  assert.deepEqual(missing.verifyCommands, [])
+
+  const readErr = parsePlanSnapshot(".opencode/docs/plans/p1.md", null)
+  assert.equal(readErr.parseStatus, "read_error")
+  assert.equal(readErr.version, "read_error")
+  assert.deepEqual(readErr.allowedFiles, [])
+  assert.deepEqual(readErr.verifyCommands, [])
+})
+
+test("parseAllowedFilesFromPlanContent: fenced code block tokens accepted, comments/fences skipped", () => {
+  const plan = `# Plan
+## Allowed Files (File-by-File Change Plan)
+- \`src/outside.ts\`
+\`\`\`text
+# files to touch
+// comment line
+src/fenced.ts
+- \`tests/fenced.test.ts\` (Create)
+package.json
+https://example.com
+\`\`\`
+## 7. Verification Commands
+- \`npm test\`
+`
+  const snap = parsePlanSnapshot("plan.md", plan)
+  assert.deepEqual(
+    snap.allowedFiles.sort(),
+    ["package.json", "src/fenced.ts", "src/outside.ts", "tests/fenced.test.ts"].sort(),
+  )
+})
+
+test("readPlanSnapshot: existing file ok, deleted/missing file read_error", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-mode-snap-"))
+  try {
+    const planPath = path.join(dir, "plan.md")
+    fs.writeFileSync(planPath, SNAPSHOT_PLAN, "utf8")
+    const ok = readPlanSnapshot(planPath)
+    assert.equal(ok.parseStatus, "ok")
+    assert.equal(ok.planPath, planPath)
+    assert.ok(ok.allowedFiles.includes("src/a.ts"))
+    fs.rmSync(planPath)
+    const err = readPlanSnapshot(planPath)
+    assert.equal(err.parseStatus, "read_error")
+    assert.equal(err.version, "read_error")
+    assert.deepEqual(err.allowedFiles, [])
+    assert.deepEqual(err.verifyCommands, [])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("extractPlanPathFromText: multi-plan prefers execution cue / last docs/plans / last match", () => {
+  const workdir = "/Users/me/proj"
+  const p1 = "/Users/me/proj/.opencode/docs/plans/old.md"
+  const p2 = "/Users/me/proj/.opencode/docs/plans/new.md"
+  const p3 = "/Users/me/.opencode/plan/legacy.md"
+  const exists = (p: string) => [p1, p2, p3].includes(p)
+
+  // Explicit execution cue wins even if the old plan appears first.
+  assert.equal(
+    extractPlanPathFromText(
+      `Ref old plan .opencode/docs/plans/old.md; execute .opencode/docs/plans/new.md`,
+      workdir,
+      exists,
+    ),
+    p2,
+  )
+  // No cue: last docs/plans match wins over earlier docs/plans and legacy.
+  assert.equal(
+    extractPlanPathFromText(
+      `Look at .opencode/docs/plans/old.md and .opencode/docs/plans/new.md (legacy ~/.opencode/plan/legacy.md)`,
+      workdir,
+      exists,
+    ),
+    p2,
+  )
+  // Chinese cue also binds the target plan.
+  assert.equal(
+    extractPlanPathFromText(
+      `参考 .opencode/docs/plans/old.md，按照 .opencode/docs/plans/new.md 执行`,
+      workdir,
+      exists,
+    ),
+    p2,
+  )
+  // Only legacy matches -> last existing overall.
+  assert.equal(
+    extractPlanPathFromText("See /Users/me/.opencode/plan/legacy.md", workdir, exists),
+    p3,
+  )
+  // Issue docs still excluded.
+  assert.equal(
+    extractPlanPathFromText(
+      "See .opencode/docs/issues/2026-12-15-why-oom.md and .opencode/docs/plans/old.md",
+      workdir,
+      exists,
+    ),
+    p1,
+  )
+})
+
+test("extractReviewVerdict: explicit PASS / CHANGES_REQUESTED / UNKNOWN markers", () => {
+  assert.equal(extractReviewVerdict("Verdict: PASS — no blocking issues."), "PASS")
+  assert.equal(extractReviewVerdict("APPROVED. Looks good."), "PASS")
+  assert.equal(extractReviewVerdict("NO_BLOCKING issues found"), "PASS")
+  assert.equal(extractReviewVerdict("Verdict: CHANGES_REQUESTED\n- bug at line 3"), "CHANGES_REQUESTED")
+  assert.equal(extractReviewVerdict("Changes requested: fix the null check"), "CHANGES_REQUESTED")
+  assert.equal(extractReviewVerdict("NEEDS_FIX: missing regression test"), "CHANGES_REQUESTED")
+  assert.equal(extractReviewVerdict("BLOCKING: data race in cache"), "CHANGES_REQUESTED")
+  assert.equal(extractReviewVerdict("There is no blocking issue; PASS"), "PASS")
+  assert.equal(
+    extractReviewVerdict("Verdict: PASS — no remaining blocking issues."),
+    "PASS",
+  )
+  assert.equal(
+    extractReviewVerdict("Verdict: PASS\nThis is not a blocking issue and nothing blocking remains."),
+    "PASS",
+  )
+  assert.equal(extractReviewVerdict("**BLOCKING**: data race in cache"), "CHANGES_REQUESTED")
+  assert.equal(extractReviewVerdict("Found a blocking issue in the cache path."), "CHANGES_REQUESTED")
+  assert.equal(
+    extractReviewVerdict("- **Verdict**: `PASS`\n- **Blocking Findings**: None"),
+    "PASS",
+  )
+  assert.equal(
+    extractReviewVerdict("- **Verdict**: `CLEAN`\n- **Issues to Fix**: None"),
+    "PASS",
+  )
+  assert.equal(
+    extractReviewVerdict("- **Verdict**: `FIX_NEEDED`\n- **Issues to Fix**:\n  1. bug"),
+    "CHANGES_REQUESTED",
+  )
+  assert.equal(
+    extractReviewVerdict(
+      "- **Verdict**: `NO_BLOCKING`\n\nPreviously had `FIX_NEEDED`, now resolved.",
+    ),
+    "PASS",
+  )
+  assert.equal(extractReviewVerdict("- **Blocking Findings**: None"), "UNKNOWN")
+  assert.equal(extractReviewVerdict("Blocking Issues: None\nLooks fine."), "UNKNOWN")
+  assert.equal(extractReviewVerdict("I have some thoughts about the design"), "UNKNOWN")
+  assert.equal(extractReviewVerdict(""), "UNKNOWN")
+})
+
+test("summarizeFreshCoderReviews: dispatch/running/stale/incomplete never report YES", () => {
+  const mk = (partial: Partial<ReviewRunRecord> & { childSessionID: string }): ReviewRunRecord => ({
+    agent: "coder-review",
+    targetEditSeq: 5,
+    status: "running",
+    startedAt: 1,
+    ...partial,
+  })
+  const runEnabled = (runs: ReviewRunRecord[], lastEditSeq = 5, enabled = true) =>
+    summarizeFreshCoderReviews({ enabled, lastEditSeq, runs })
+
+  // Not enabled
+  const disabled = runEnabled([mk({ childSessionID: "r1", status: "completed", verdict: "PASS" })], 5, false)
+  assert.equal(disabled.hasValidCompletedForLatestEdit, false)
+  assert.equal(disabled.hasActiveOrCompletedForLatestEdit, false)
+  assert.equal(disabled.summaryLine, "DISABLED")
+
+  // Running only -> IN_PROGRESS, not verification evidence
+  const running = runEnabled([mk({ childSessionID: "r1", status: "running" })])
+  assert.equal(running.hasValidCompletedForLatestEdit, false)
+  assert.equal(running.hasActiveOrCompletedForLatestEdit, true)
+  assert.match(running.summaryLine, /^IN_PROGRESS/)
+
+  // Completed on latest edit -> YES with verdict
+  const passed = runEnabled([mk({ childSessionID: "r1", status: "completed", verdict: "PASS" })])
+  assert.equal(passed.hasValidCompletedForLatestEdit, true)
+  assert.equal(passed.hasActiveOrCompletedForLatestEdit, true)
+  assert.match(passed.summaryLine, /^YES/)
+  assert.ok(passed.summaryLine.includes("PASS"))
+
+  // Completed on older edit after newer edit -> STALE
+  const stale = runEnabled([
+    mk({ childSessionID: "r1", status: "completed", verdict: "PASS", targetEditSeq: 4 }),
+  ])
+  assert.equal(stale.hasValidCompletedForLatestEdit, false)
+  assert.equal(stale.hasActiveOrCompletedForLatestEdit, false)
+  assert.match(stale.summaryLine, /^STALE/)
+
+  // Failed / cancelled -> INCOMPLETE
+  const failed = runEnabled([mk({ childSessionID: "r1", status: "failed" })])
+  assert.equal(failed.hasValidCompletedForLatestEdit, false)
+  assert.equal(failed.hasActiveOrCompletedForLatestEdit, false)
+  assert.match(failed.summaryLine, /^INCOMPLETE/)
+
+  const cancelled = runEnabled([mk({ childSessionID: "r1", status: "cancelled" })])
+  assert.match(cancelled.summaryLine, /^INCOMPLETE/)
+
+  // Zero edits -> NO
+  const noEdits = runEnabled([mk({ childSessionID: "r1", status: "completed", verdict: "PASS" })], 0)
+  assert.equal(noEdits.hasValidCompletedForLatestEdit, false)
+  assert.match(noEdits.summaryLine, /^NO/)
+
+  // No runs at all -> NO
+  assert.match(runEnabled([]).summaryLine, /^NO/)
+})
+
+test("summarizeVerificationState: test failure sticks after later passing lint; missing/unknown/rerun", () => {
+  const base = {
+    lastEditSeq: 3,
+    lastVerifySeq: 7,
+    lastVerifyStatus: "passed" as const,
+    planVerifyCommands: ["npm test", "npm run lint"],
+    planVerifyObserved: new Map<string, "passed" | "failed" | "unknown">([
+      ["npm test", "failed"],
+      ["npm run lint", "passed"],
+    ]),
+    extraVerifyByCmd: new Map<string, "passed" | "failed" | "unknown">(),
+  }
+  const failedSummary = summarizeVerificationState(base)
+  assert.equal(failedSummary.status, "failed")
+  assert.equal(failedSummary.allPlanPassed, false)
+  assert.deepEqual(failedSummary.failedPlanCommands, [{ cmd: "npm test", status: "failed" }])
+  assert.deepEqual(failedSummary.missingPlanCommands, [])
+  // Speed guard must also refuse with a failed extra/plan observation.
+  assert.equal(isCoderVerifiedCleanForSpeedGuard({ ...base, isParallelWave: true }), false)
+
+  // Later passing lint NEVER flips the failed test back to passed.
+  const lintPassAgain = summarizeVerificationState({
+    ...base,
+    planVerifyObserved: new Map([
+      ["npm test", "failed"],
+      ["npm run lint", "passed"],
+    ]),
+  })
+  assert.equal(lintPassAgain.status, "failed")
+
+  // Missing plan command -> incomplete
+  const missing = summarizeVerificationState({
+    lastEditSeq: 3,
+    lastVerifySeq: 7,
+    lastVerifyStatus: "passed",
+    planVerifyCommands: ["npm test", "npm run lint"],
+    planVerifyObserved: new Map([["npm test", "passed"]]),
+    extraVerifyByCmd: new Map(),
+  })
+  assert.equal(missing.status, "incomplete")
+  assert.deepEqual(missing.missingPlanCommands, ["npm run lint"])
+
+  // Unknown output -> unknown, extra commands included; parallel wave rejected
+  const unknown = summarizeVerificationState({
+    lastEditSeq: 3,
+    lastVerifySeq: 7,
+    lastVerifyStatus: "passed",
+    planVerifyCommands: [],
+    planVerifyObserved: new Map(),
+    extraVerifyByCmd: new Map([["npm test", "unknown"]]),
+  })
+  assert.equal(unknown.status, "unknown")
+  assert.deepEqual(unknown.failedExtraCommands, [{ cmd: "npm test", status: "unknown" }])
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 3,
+      lastVerifySeq: 7,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: [],
+      planVerifyObserved: new Map(),
+      extraVerifyByCmd: new Map([["npm test", "unknown"]]),
+    }),
+    false,
+  )
+
+  // Extra command failure blocked even when no plan commands exist.
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 3,
+      lastVerifySeq: 7,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: [],
+      planVerifyObserved: new Map(),
+      extraVerifyByCmd: new Map([["npm test", "failed"]]),
+    }),
+    false,
+  )
+
+  // Rerunning the same extra command and passing clears its previous failure -> passed.
+  const rerunPassed = summarizeVerificationState({
+    lastEditSeq: 3,
+    lastVerifySeq: 9,
+    lastVerifyStatus: "passed",
+    planVerifyCommands: ["npm test"],
+    planVerifyObserved: new Map([["npm test", "passed"]]),
+    extraVerifyByCmd: new Map([["npm run lint", "passed"]]),
+  })
+  assert.equal(rerunPassed.status, "passed")
+  assert.equal(rerunPassed.allPlanPassed, true)
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 3,
+      lastVerifySeq: 9,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test"],
+      planVerifyObserved: new Map([["npm test", "passed"]]),
+      extraVerifyByCmd: new Map([["npm run lint", "passed"]]),
+    }),
+    true,
+  )
+
+  // No verification after the last edit -> none
+  const none = summarizeVerificationState({
+    lastEditSeq: 10,
+    lastVerifySeq: 7,
+    lastVerifyStatus: "passed",
+    planVerifyCommands: [],
+    planVerifyObserved: new Map(),
+    extraVerifyByCmd: new Map(),
+  })
+  assert.equal(none.status, "none")
+  const zeroSeq = summarizeVerificationState({
+    lastEditSeq: 0,
+    lastVerifySeq: 0,
+    lastVerifyStatus: "none",
+    planVerifyCommands: [],
+    planVerifyObserved: new Map(),
+    extraVerifyByCmd: new Map(),
+  })
+  assert.equal(zeroSeq.status, "none")
+})
+
+test("shouldTriggerCoderSelfReflection: aggregate verify status & active review gate", () => {
+  const base = {
+    editedCount: 1,
+    lastEditSeq: 5,
+    lastVerifySeq: 5,
+    lastVerifyStatus: "passed" as const,
+    lastDiffSeq: 5,
+    stageBNudgedEditSeq: -1,
+    freshCoderReview: true,
+    freshReviewsThisRound: 0,
+    selfReflectionNudgesThisRound: 0,
+  }
+  assert.equal(shouldTriggerReflection(base), true)
+  assert.equal(shouldTriggerReflection({ ...base, aggregateVerifyStatus: "failed" }), false)
+  assert.equal(shouldTriggerReflection({ ...base, aggregateVerifyStatus: "incomplete" }), false)
+  assert.equal(shouldTriggerReflection({ ...base, aggregateVerifyStatus: "passed" }), true)
+  assert.equal(
+    shouldTriggerReflection({ ...base, hasActiveOrCompletedReviewForLatestEdit: true }),
+    false,
+  )
+  assert.equal(
+    shouldTriggerReflection({ ...base, hasActiveOrCompletedReviewForLatestEdit: false }),
+    true,
+  )
+  // Backward compat with freshReviewsThisRound still works when new gate field omitted.
+  assert.equal(shouldTriggerReflection({ ...base, freshReviewsThisRound: 1 }), false)
+})
+
+test("noise helpers: binary/generated path detection, cache truncation, bilingual nudges", () => {
+  for (const p of [
+    "assets/logo.PNG",
+    "src/photo.jpeg",
+    "src/photo.jpg",
+    "docs/readme.pdf",
+    "bundle.zip",
+    "dist/app.min.js",
+    "dist/app.min.css",
+    "app.js.map",
+    "wasm/core.wasm",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "/Users/me/repo/pkg/package-lock.json",
+  ]) {
+    assert.equal(isNoisyBinaryOrGeneratedReadPath(p), true, p)
+  }
+  for (const p of [
+    "src/a.ts",
+    "src/app.json",
+    "package.json",
+    "dist/app.js",
+    "README.md",
+    "src/map.ts",
+    "",
+  ]) {
+    assert.equal(isNoisyBinaryOrGeneratedReadPath(p), false, p)
+  }
+
+  assert.equal(detectCacheTruncation(300_000, 29_999), true)
+  assert.equal(detectCacheTruncation(300_000, 30_000), false)
+  assert.equal(detectCacheTruncation(299_999, 0), false)
+  assert.equal(detectCacheTruncation(410_000, 10_000), true)
+  assert.equal(detectCacheTruncation(410_000, 200_000), false)
+
+  const noisyZh = buildNoisyReadNudge("zh", "assets/logo.png")
+  const noisyEn = buildNoisyReadNudge("en", "assets/logo.png")
+  assert.ok(noisyZh.includes("[ab-mode NOISY READ]") && noisyZh.includes("logo.png") && noisyZh.includes("explore"))
+  assert.ok(noisyEn.includes("[ab-mode NOISY READ]") && noisyEn.includes("logo.png") && noisyEn.includes("explore"))
+
+  const execZh = buildHugeExecuteNudge("zh", 45_000)
+  const execEn = buildHugeExecuteNudge("en", 45_000)
+  assert.ok(execZh.includes("[ab-mode HUGE OUTPUT]") && execZh.includes("45k"))
+  assert.ok(execEn.includes("[ab-mode HUGE OUTPUT]") && execEn.includes("45k"))
+
+  const truncZh = buildCacheTruncationNudge("zh", 410_000, 5_000)
+  const truncEn = buildCacheTruncationNudge("en", 410_000, 5_000)
+  assert.ok(truncZh.includes("[ab-mode CACHE TRUNCATION]") && truncZh.includes("410k"))
+  assert.ok(truncEn.includes("[ab-mode CACHE TRUNCATION]") && truncEn.includes("410k"))
+  assert.ok(truncEn.includes("/compact") && truncZh.includes("/compact"))
+})

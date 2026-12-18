@@ -39,6 +39,13 @@ test("readSmallModelFromConfigs: project config wins, malformed/missing skipped"
 
 const auto: AnchorLike = { topic: "修复 ab-mode 轮数", constraints: [], outOfScope: [], locked: false, source: "auto" }
 const plan: AnchorLike = { ...auto, source: "plan" }
+const richAuto: AnchorLike = {
+  topic: "修复 AB Mode 轮数",
+  constraints: ["Fix AB Mode", "Keep Fast"],
+  outOfScope: ["Do Not Touch RPC"],
+  locked: false,
+  source: "auto",
+}
 
 test("decideAnchorUpdate: keep is honored so the anchor entry stays byte-identical", () => {
   assert.deepEqual(decideAnchorUpdate(auto, { keep: true }, false), { action: "keep" })
@@ -46,15 +53,177 @@ test("decideAnchorUpdate: keep is honored so the anchor entry stays byte-identic
   assert.deepEqual(decideAnchorUpdate(auto, { pivot: false }, false), { action: "keep" })
 })
 
+test("decideAnchorUpdate: auto + non-pivot cosmetic rewording keeps the previous anchor", () => {
+  assert.deepEqual(
+    decideAnchorUpdate(
+      richAuto,
+      {
+        pivot: false,
+        topic: "完全不同的措辞",
+        constraints: ["Fix AB Mode", "Keep Fast"],
+        outOfScope: ["Do Not Touch RPC"],
+      },
+      false,
+    ),
+    { action: "keep" },
+  )
+  assert.deepEqual(
+    decideAnchorUpdate(
+      richAuto,
+      {
+        pivot: false,
+        topic: "另一个标题",
+        constraints: ["keep   fast", " fix ab mode "],
+        outOfScope: ["do not touch rpc"],
+      },
+      false,
+    ),
+    { action: "keep" },
+  )
+})
+
+test("decideAnchorUpdate: auto + non-pivot new constraint replaces but preserves prev.topic", () => {
+  const decision = decideAnchorUpdate(
+    richAuto,
+    {
+      pivot: false,
+      topic: "润色后的标题",
+      constraints: ["Fix AB Mode", "Keep Fast", "Cover New Case"],
+      outOfScope: ["Do Not Touch RPC"],
+    },
+    false,
+  )
+  assert.deepEqual(decision, {
+    action: "replace",
+    topic: richAuto.topic,
+    constraints: ["Fix AB Mode", "Keep Fast", "Cover New Case"],
+    outOfScope: ["Do Not Touch RPC"],
+  })
+})
+
+test("decideAnchorUpdate: auto + non-pivot new outOfScope replaces but preserves prev.topic", () => {
+  const decision = decideAnchorUpdate(
+    richAuto,
+    {
+      pivot: false,
+      topic: "润色后的标题",
+      constraints: ["Fix AB Mode", "Keep Fast"],
+      outOfScope: ["Do Not Touch RPC", "No New Docs"],
+    },
+    false,
+  )
+  assert.deepEqual(decision, {
+    action: "replace",
+    topic: richAuto.topic,
+    constraints: ["Fix AB Mode", "Keep Fast"],
+    outOfScope: ["Do Not Touch RPC", "No New Docs"],
+  })
+})
+
+test("decideAnchorUpdate: auto + non-pivot removed constraint counts as a change", () => {
+  const decision = decideAnchorUpdate(
+    richAuto,
+    {
+      pivot: false,
+      topic: "润色后的标题",
+      constraints: ["Fix AB Mode"],
+      outOfScope: ["Do Not Touch RPC"],
+    },
+    false,
+  )
+  assert.deepEqual(decision, {
+    action: "replace",
+    topic: richAuto.topic,
+    constraints: ["Fix AB Mode"],
+    outOfScope: ["Do Not Touch RPC"],
+  })
+})
+
+test("decideAnchorUpdate: auto + non-pivot omitted field falls back to previous rules", () => {
+  const decision = decideAnchorUpdate(
+    richAuto,
+    {
+      pivot: false,
+      topic: "润色后的标题",
+      constraints: ["Fix AB Mode", "Keep Fast", "Cover New Case"],
+    },
+    false,
+  )
+  assert.deepEqual(decision, {
+    action: "replace",
+    topic: richAuto.topic,
+    constraints: ["Fix AB Mode", "Keep Fast", "Cover New Case"],
+    outOfScope: richAuto.outOfScope,
+  })
+})
+
+test("decideAnchorUpdate: auto + non-pivot omitted both arrays keeps the previous anchor", () => {
+  assert.deepEqual(
+    decideAnchorUpdate(richAuto, { pivot: false, topic: "润色标题" }, false),
+    { action: "keep" },
+  )
+})
+
+test("decideAnchorUpdate: auto + non-pivot omitted outOfScope with case-only constraint diff keeps", () => {
+  assert.deepEqual(
+    decideAnchorUpdate(
+      richAuto,
+      { pivot: false, topic: "润色标题", constraints: ["fix ab mode", "keep fast"] },
+      false,
+    ),
+    { action: "keep" },
+  )
+})
+
+test("decideAnchorUpdate: auto + pivot replaces with the new topic", () => {
+  const decision = decideAnchorUpdate(
+    richAuto,
+    { pivot: true, topic: "全新任务", constraints: ["New Rule"], outOfScope: [] },
+    false,
+  )
+  assert.deepEqual(decision, {
+    action: "replace",
+    topic: "全新任务",
+    constraints: ["New Rule"],
+    outOfScope: [],
+  })
+})
+
 test("decideAnchorUpdate: plan anchors are sticky unless the user pivots", () => {
   assert.deepEqual(decideAnchorUpdate(plan, { pivot: false, topic: "改写措辞" }, false), { action: "keep" })
-  assert.equal(decideAnchorUpdate(plan, { pivot: true, topic: "新任务" }, false).action, "replace")
+  assert.deepEqual(
+    decideAnchorUpdate(
+      { ...richAuto, source: "plan" },
+      { pivot: false, topic: "改写措辞", constraints: ["Brand New Rule"], outOfScope: [] },
+      false,
+    ),
+    { action: "keep" },
+  )
+  const decision = decideAnchorUpdate(plan, { pivot: true, topic: "新任务" }, false)
+  assert.equal(decision.action, "replace")
+  assert.equal((decision as { topic: string }).topic, "新任务")
 })
 
 test("decideAnchorUpdate: force refresh and first anchor always replace", () => {
+  const forced = decideAnchorUpdate(richAuto, { keep: true, topic: "x" }, true)
+  assert.equal(forced.action, "replace")
+  assert.equal((forced as { topic: string }).topic, "x")
   assert.equal(decideAnchorUpdate(plan, { keep: true, topic: "x" }, true).action, "replace")
   assert.equal(decideAnchorUpdate(null, { topic: "首个主题" }, false).action, "replace")
-  assert.equal(decideAnchorUpdate(auto, { pivot: false, topic: "补充约束" }, false).action, "replace")
+  assert.deepEqual(decideAnchorUpdate(auto, { pivot: false, topic: "补充约束" }, false), {
+    action: "keep",
+  })
+  const newRule = decideAnchorUpdate(
+    auto,
+    { pivot: false, topic: "补充约束", constraints: ["新增约束"], outOfScope: [] },
+    false,
+  )
+  assert.deepEqual(newRule, {
+    action: "replace",
+    topic: auto.topic,
+    constraints: ["新增约束"],
+    outOfScope: [],
+  })
 })
 
 import { classifyVerifyRun, cleanAnchorText, isVerifyShellCommand } from "../plugins/focus-recap/lib.ts"

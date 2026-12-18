@@ -520,6 +520,8 @@ export default Plugin.define({
     const runningChildrenByRoot = new Map<string, Set<string>>()
     const childLastVerifiedAt = new Map<string, number>()
     const syncedAnchorHashBySession = new Map<string, string>()
+    /** Per-session serialization tail for `syncAnchorToSession` so concurrent boundaries never race. */
+    const anchorSyncInFlight = new Map<string, Promise<void>>()
     const recapInFlight = new Set<string>()
     const recapRerun = new Map<string, { outcome: RecapOutcome; force: boolean; turn: TurnTracker | undefined }>()
     const anchorInFlight = new Set<string>()
@@ -758,29 +760,42 @@ export default Plugin.define({
       anchor: FocusAnchorPayload | null,
       forSubagent: boolean,
     ): Promise<void> => {
-      const effectiveAnchor = config.enabled && config.focusEnabled ? anchor : null
-      const nextHash = effectiveAnchor
-        ? `${forSubagent ? "sub:" : "root:"}${anchorFingerprint(effectiveAnchor)}`
-        : ""
-      const prevHash = syncedAnchorHashBySession.get(targetSessionID)
-      if (prevHash === nextHash) return
+      // Serialize per session: idle + prompt boundaries can fire concurrently, and both used to
+      // observe the same stale `syncedAnchorHashBySession` then issue duplicate `entry.put` calls.
+      const previous = anchorSyncInFlight.get(targetSessionID) ?? Promise.resolve()
+      const task = previous.catch(() => {}).then(async () => {
+        const effectiveAnchor = config.enabled && config.focusEnabled ? anchor : null
+        const nextHash = effectiveAnchor
+          ? `${forSubagent ? "sub:" : "root:"}${anchorFingerprint(effectiveAnchor)}`
+          : ""
+        const prevHash = syncedAnchorHashBySession.get(targetSessionID)
+        if (prevHash === nextHash) return
 
-      try {
-        if (effectiveAnchor) {
-          await ctx.session.instructions.entry.put({
-            sessionID: targetSessionID,
-            key: INSTRUCTION_ENTRY_KEY,
-            value: renderAnchorInstruction(effectiveAnchor, forSubagent),
-          })
-        } else if (prevHash !== undefined) {
-          await ctx.session.instructions.entry.remove({
-            sessionID: targetSessionID,
-            key: INSTRUCTION_ENTRY_KEY,
-          })
+        try {
+          if (effectiveAnchor) {
+            await ctx.session.instructions.entry.put({
+              sessionID: targetSessionID,
+              key: INSTRUCTION_ENTRY_KEY,
+              value: renderAnchorInstruction(effectiveAnchor, forSubagent),
+            })
+          } else if (prevHash !== undefined) {
+            await ctx.session.instructions.entry.remove({
+              sessionID: targetSessionID,
+              key: INSTRUCTION_ENTRY_KEY,
+            })
+          }
+          syncedAnchorHashBySession.set(targetSessionID, nextHash)
+        } catch {
+          // Non-fatal: session may be closed or ephemeral.
         }
-        syncedAnchorHashBySession.set(targetSessionID, nextHash)
-      } catch {
-        // Non-fatal: session may be closed or ephemeral.
+      })
+      anchorSyncInFlight.set(targetSessionID, task)
+      try {
+        await task
+      } finally {
+        if (anchorSyncInFlight.get(targetSessionID) === task) {
+          anchorSyncInFlight.delete(targetSessionID)
+        }
       }
     }
 
