@@ -1772,3 +1772,218 @@ test("noise helpers: binary/generated path detection, cache truncation, bilingua
   assert.ok(truncEn.includes("[ab-mode CACHE TRUNCATION]") && truncEn.includes("410k"))
   assert.ok(truncEn.includes("/compact") && truncZh.includes("/compact"))
 })
+
+// ---- Phase 2: preload pack, slow-tool attribution, heavy-context reuse, serial-batch tip ----
+import {
+  PRELOADED_REVIEW_MARKER,
+  SLOW_TOOL_THRESHOLD_MS,
+  buildCodeReviewPreloadBlock,
+  buildCoderReuseHeavyContextNote,
+  buildPlanReviewPreloadBlock,
+  buildSerialBatchTip,
+  formatSlowToolsAuditLine,
+  recordSlowToolRun,
+} from "../plugins/ab-mode/lib.ts"
+
+test("buildCodeReviewPreloadBlock: empty -> '', normal fields, Turn-1 guidance, truncation", () => {
+  assert.equal(buildCodeReviewPreloadBlock({ gitStatusShort: "", gitDiffStat: "" }), "")
+  assert.equal(buildCodeReviewPreloadBlock({ gitStatusShort: "  \n", gitDiffStat: "\n", editedFiles: [] }), "")
+
+  const normal = buildCodeReviewPreloadBlock({
+    gitStatusShort: " M src/a.ts\n?? src/new.ts",
+    gitDiffStat: " src/a.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+    planPath: ".opencode/docs/plans/p.md",
+    editedFiles: ["src/a.ts", "src/b.ts"],
+    verifySummaryLine: "Post-edit verification: PASSED",
+  })
+  assert.ok(normal.includes(PRELOADED_REVIEW_MARKER))
+  assert.ok(normal.includes("Read-only navigation index"))
+  assert.ok(normal.includes("full source-read and diff access is unchanged"))
+  assert.ok(normal.includes("Turn 1"))
+  assert.ok(normal.includes("Plan: .opencode/docs/plans/p.md"))
+  assert.ok(normal.includes("Edited files (2): src/a.ts, src/b.ts"))
+  assert.ok(normal.includes("Verification: Post-edit verification: PASSED"))
+  assert.ok(normal.includes("git status --short:"))
+  assert.ok(normal.includes(" M src/a.ts"))
+  assert.ok(normal.includes("git diff --stat:"))
+  assert.ok(normal.includes("1 file changed"))
+
+  // >25 edited files capped
+  const manyFiles = buildCodeReviewPreloadBlock({
+    gitStatusShort: "",
+    gitDiffStat: "",
+    editedFiles: Array.from({ length: 28 }, (_, i) => `src/f${i}.ts`),
+  })
+  assert.ok(manyFiles.includes("Edited files (28):"))
+  assert.ok(manyFiles.includes("... (+3 more files)"))
+
+  // >40 status lines / >60 diff lines truncated with markers
+  const statusLines = Array.from({ length: 50 }, (_, i) => ` M src/f${i}.ts`).join("\n")
+  const diffLines = Array.from({ length: 65 }, (_, i) => ` src/f${i}.ts | 2 +-`).join("\n")
+  const truncated = buildCodeReviewPreloadBlock({
+    gitStatusShort: statusLines,
+    gitDiffStat: diffLines,
+  })
+  assert.ok(truncated.includes("... (+10 more lines)"))
+  assert.ok(truncated.includes("... (+5 more lines)"))
+  assert.ok(truncated.includes(" M src/f39.ts"))
+  assert.ok(!truncated.includes(" M src/f40.ts"))
+  assert.ok(truncated.includes(" src/f59.ts | 2 +-"))
+  assert.ok(!truncated.includes(" src/f60.ts | 2 +-"))
+
+  // Custom caps respected
+  const custom = buildCodeReviewPreloadBlock({
+    gitStatusShort: "a\nb\nc",
+    gitDiffStat: "d\ne",
+    maxStatusLines: 2,
+    maxDiffLines: 1,
+  })
+  assert.ok(custom.includes("... (+1 more lines)"))
+})
+
+test("buildPlanReviewPreloadBlock: parse status, [exists]/[new], allowed/verify caps, guidance", () => {
+  const snap = parsePlanSnapshot(".opencode/docs/plans/p.md", SNAPSHOT_PLAN)
+  const block = buildPlanReviewPreloadBlock({
+    planPath: ".opencode/docs/plans/p.md",
+    snapshot: snap,
+    fileExistence: [
+      { path: "src/a.ts", exists: true },
+      { path: "src/new.ts", exists: false },
+    ],
+  })
+  assert.ok(block.includes(PRELOADED_REVIEW_MARKER))
+  assert.ok(block.includes("Plan: .opencode/docs/plans/p.md (parse: ok)"))
+  assert.ok(block.includes("Allowed Files (2):"))
+  assert.ok(block.includes("  - [exists] src/a.ts"))
+  assert.ok(block.includes("  - [new] src/new.ts"))
+  assert.ok(block.includes("Verification Commands (2):"))
+  assert.ok(block.includes("  - npm test -- a.test.ts"))
+  assert.ok(block.includes("  - npx tsc --noEmit"))
+  assert.ok(block.includes("Read-only navigation index"))
+  assert.ok(block.includes("full source-read and diff access is unchanged"))
+
+  // Caps: max 30 file entries / 12 verify commands with overflow markers.
+  const bigSnapshot = {
+    ...snap,
+    allowedFiles: Array.from({ length: 35 }, (_, i) => `src/f${i}.ts`),
+    verifyCommands: Array.from({ length: 15 }, (_, i) => `cmd-${i}`),
+  }
+  const bigBlock = buildPlanReviewPreloadBlock({
+    planPath: "p.md",
+    snapshot: bigSnapshot,
+    fileExistence: bigSnapshot.allowedFiles.map((p, i) => ({ path: p, exists: i % 2 === 0 })),
+  })
+  assert.ok(bigBlock.includes("Allowed Files (35):"))
+  assert.ok(bigBlock.includes("... (+5 more files)"))
+  assert.ok(bigBlock.includes("Verification Commands (15):"))
+  assert.ok(bigBlock.includes("... (+3 more commands)"))
+  assert.ok(bigBlock.includes("  - [exists] src/f0.ts"))
+  assert.ok(bigBlock.includes("  - [new] src/f29.ts"))
+  assert.ok(!bigBlock.includes("src/f30.ts"))
+  assert.ok(!bigBlock.includes("cmd-12"))
+
+  // All-glob plan: globs are tagged [glob], never misreported as [new] files (R2-1).
+  const globOnly = buildPlanReviewPreloadBlock({
+    planPath: "p.md",
+    snapshot: { ...snap, allowedFiles: ["src/**/*.ts", "tests/?.test.ts"] },
+    fileExistence: [],
+  })
+  assert.ok(globOnly.includes("Allowed Files (2):"))
+  assert.ok(globOnly.includes("  - [glob] src/**/*.ts"))
+  assert.ok(globOnly.includes("  - [glob] tests/?.test.ts"))
+  assert.ok(!globOnly.includes("[new] src/**/*.ts"))
+  assert.ok(!globOnly.includes("[new] tests/?.test.ts"))
+  // Glob entries mistakenly passed in fileExistence are also never rendered as [new].
+  const globPassed = buildPlanReviewPreloadBlock({
+    planPath: "p.md",
+    snapshot: { ...snap, allowedFiles: ["src/**/*.ts"] },
+    fileExistence: [{ path: "src/**/*.ts", exists: false }],
+  })
+  assert.ok(globPassed.includes("  - [glob] src/**/*.ts"))
+  assert.ok(!globPassed.includes("[new] src/**/*.ts"))
+})
+
+test("recordSlowToolRun & formatSlowToolsAuditLine: threshold, Top-3 desc, undefined below 30s", () => {
+  assert.equal(SLOW_TOOL_THRESHOLD_MS, 60_000)
+  type SlowToolRecord = Parameters<typeof recordSlowToolRun>[1]
+  const entry = (label: string, durationMs: number): SlowToolRecord => ({
+    tool: label.split(" ")[0]!,
+    label,
+    durationMs,
+  })
+
+  // Sub-threshold entries ignored; boundary 60s accepted.
+  assert.deepEqual(recordSlowToolRun([], entry("shell a", 59_999)), [])
+  assert.deepEqual(recordSlowToolRun([], entry("shell a", 60_000)), [entry("shell a", 60_000)])
+  assert.deepEqual(recordSlowToolRun([], entry("shell a", 100_000), 3, 120_000), [])
+
+  // Top-3 sorted descending.
+  let recs = recordSlowToolRun([], entry("shell a", 65_000))
+  recs = recordSlowToolRun(recs, entry("shell b", 90_000))
+  recs = recordSlowToolRun(recs, entry("edit c", 70_000))
+  recs = recordSlowToolRun(recs, entry("read d", 120_000))
+  assert.deepEqual(
+    recs.map((r) => `${r.label}:${r.durationMs}`),
+    ["read d:120000", "shell b:90000", "edit c:70000"],
+  )
+  // Input array not mutated.
+  const orig = [entry("shell a", 61_000)]
+  recordSlowToolRun(orig, entry("shell b", 62_000))
+  assert.equal(orig.length, 1)
+
+  // formatSlowToolsAuditLine
+  assert.equal(formatSlowToolsAuditLine({ elapsedMs: 120_000, totalToolWallMs: 29_999, slowTools: [] }), undefined)
+  assert.equal(
+    formatSlowToolsAuditLine({ elapsedMs: 65_000, totalToolWallMs: 50_000, slowTools: [] }),
+    "- Tool wall-time breakdown: tools 50s / model+wait 15s",
+  )
+  assert.equal(
+    formatSlowToolsAuditLine({
+      elapsedMs: 125_000,
+      totalToolWallMs: 92_000,
+      slowTools: [entry("shell test", 65_000), entry("edit a.ts", 61_000)],
+    }),
+    "- Tool wall-time breakdown: tools 1m32s / model+wait 33s; slow (>=60s): shell test (1m05s), edit a.ts (1m01s)",
+  )
+  // Clamped against elapsedMs.
+  assert.equal(
+    formatSlowToolsAuditLine({ elapsedMs: 40_000, totalToolWallMs: 50_000, slowTools: [] }),
+    "- Tool wall-time breakdown: tools 40s / model+wait 0s",
+  )
+  // Slow tools present even when wall total < 30s still returns a line.
+  const line = formatSlowToolsAuditLine({
+    elapsedMs: 20_000,
+    totalToolWallMs: 10_000,
+    slowTools: [entry("shell x", 80_000)],
+  })
+  assert.ok(line?.startsWith("- Tool wall-time breakdown: tools 10s / model+wait 10s; slow (>=60s): "))
+})
+
+test("buildCoderReuseHeavyContextNote & buildSerialBatchTip: bilingual output + keywords", () => {
+  const zh = buildCoderReuseHeavyContextNote({ language: "zh", turns: 35, toolCalls: 90 })
+  const en = buildCoderReuseHeavyContextNote({ language: "en", turns: 35, toolCalls: 90 })
+  for (const text of [zh, en]) {
+    assert.ok(text.includes("[ab-mode REUSE NOTE]"))
+    assert.ok(text.includes("35"))
+    assert.ok(text.includes("90"))
+  }
+  assert.ok(zh.includes("仍允许") && zh.includes("新开 coder"))
+  assert.ok(en.includes("Reuse is still allowed") && en.includes("fresh coder"))
+  const withTokens = buildCoderReuseHeavyContextNote({
+    language: "en",
+    turns: 28,
+    toolCalls: 70,
+    totalTokens: 145_000,
+  })
+  assert.ok(withTokens.includes("145k"))
+
+  for (const lang of ["zh", "en"] as const) {
+    const tip = buildSerialBatchTip(lang)
+    assert.ok(tip.includes("[ab-mode PARALLEL TIP]"))
+    assert.ok(tip.includes("Promise.allSettled"))
+    assert.ok(tip.includes("shell"))
+    assert.ok(tip.includes("execute"))
+  }
+  assert.ok(buildSerialBatchTip("en").includes("dependent serial steps unchanged"))
+  assert.ok(buildSerialBatchTip("zh").includes("有依赖的串行步骤保持不变"))
+})

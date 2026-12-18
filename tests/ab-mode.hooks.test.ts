@@ -1,5 +1,6 @@
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -96,6 +97,7 @@ interface Harness {
   rpcEmits: Array<{ name: string; payload: any }>
   reloadCount: number
   commandDefs: Map<string, any>
+  agentInstructions: Map<string, any>
   setSession(id: string, patch?: Record<string, any>): any
   setContext(sessionID: string, msgs: any[]): void
   emitEvent(event: any): void
@@ -122,6 +124,7 @@ function createHarness(workdir: string): Harness {
   const rpcHandlers: Harness["rpcHandlers"] = {}
   const rpcEmits: Harness["rpcEmits"] = []
   const commandDefs = new Map<string, any>()
+  const agentInstructions = new Map<string, any>()
   const toolDefs = new Map<string, any>()
   const eventQueue: any[] = []
   let eventWaiter: ((r: IteratorResult<any>) => void) | null = null
@@ -147,6 +150,7 @@ function createHarness(workdir: string): Harness {
     rpcEmits,
     reloadCount: 0,
     commandDefs,
+    agentInstructions,
     setSession(id: string, patch: Record<string, any> = {}) {
       const prev = sessionStore.get(id) ?? { id, directory: workdir }
       const next = { ...prev, ...patch, id, directory: patch.directory ?? prev.directory ?? workdir }
@@ -204,9 +208,10 @@ function createHarness(workdir: string): Harness {
     agent: {
       async transform(cb: (editor: any) => void) {
         cb({
-          update(_id: string, fn: (agent: any) => void) {
+          update(id: string, fn: (agent: any) => void) {
             const agent: any = {}
             fn(agent)
+            agentInstructions.set(id, agent.instructions)
           },
         })
       },
@@ -1385,4 +1390,458 @@ test("/ab same-session reset clears nudge/watermark state and second small binar
   }
   await h.invoke("execute.after", hugeRead2)
   assert.ok(hugeRead2.result.output.includes("[ab-mode NOISY READ]"))
+})
+
+// ---------------------------------------------------------------------------
+// Phase 2: Blind-review preload pack, coder slow-tool/reuse gate, prompt dedup, serial-batch tip
+// ---------------------------------------------------------------------------
+
+test("Phase 2 blind-review preload: real git repo index, explicit model preserved, idempotent, plan file index", async (t) => {
+  const h = await setupHarness(t, {
+    config: { language: "en", strictScope: false, freshCoderReview: false, autoWatchdog: false },
+  })
+  const plan = writePlan(h, "p2-preload.md", ["src/a.ts"], ["npm test"])
+  fs.mkdirSync(path.join(h.workdir, "src"), { recursive: true })
+  fs.writeFileSync(path.join(h.workdir, "src/a.ts"), "export const a = 1\n", "utf8")
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: h.workdir, stdio: "pipe" })
+  git("init", "-q")
+  git("config", "user.email", "test@example.com")
+  git("config", "user.name", "Test")
+  git("add", "-A")
+  git("commit", "-q", "-m", "init")
+  // Modified tracked file + untracked new file so both status and diff --stat are non-empty.
+  fs.writeFileSync(path.join(h.workdir, "src/a.ts"), "export const a = 2\n", "utf8")
+  fs.writeFileSync(path.join(h.workdir, "src/new.ts"), "export const n = 1\n", "utf8")
+
+  makeRoot(h)
+  await h.activateAB(ROOT_ID)
+  await dispatchCoder(h, { childID: CODER_ID, prompt: `Execute ${plan.rel}`, callID: "call-p2-coder" })
+  await coderTool(h, CODER_ID, "edit", { path: "src/a.ts", oldString: "a = 1", newString: "a = 2" })
+  await coderTool(h, CODER_ID, "shell", { command: "git diff --stat" }, { output: "1 file changed" })
+  await coderTool(
+    h,
+    CODER_ID,
+    "shell",
+    { command: "npm test" },
+    { output: "5 passed", metadata: { exitCode: 0 } },
+  )
+
+  // coder-review (dispatched from coder session): preload injected, sessionID stripped, explicit model kept.
+  const crInput: any = {
+    agent: "coder-review",
+    prompt: "Review the code changes",
+    sessionID: "ses_should_be_removed1",
+    model: "google/gemini-2.5-pro#low",
+  }
+  const crBefore = {
+    sessionID: CODER_ID,
+    tool: "subagent",
+    input: crInput,
+    callID: "call-p2-cr",
+    messageID: "msg_p2_cr",
+  }
+  await h.invoke("execute.before", crBefore)
+  assert.equal(crInput.sessionID, undefined)
+  assert.equal(crInput.model, "google/gemini-2.5-pro#low")
+  assert.ok(crInput.prompt.includes("[ab-mode Preloaded Review Context]"))
+  assert.ok(crInput.prompt.includes("full source-read and diff access is unchanged"))
+  assert.ok(crInput.prompt.includes("git diff --stat:"))
+  assert.ok(crInput.prompt.includes("src/a.ts"))
+  assert.ok(crInput.prompt.includes("Edited files (1): src/a.ts"))
+  assert.ok(crInput.prompt.includes("git status --short:"))
+  assert.ok(crInput.prompt.includes("?? src/new.ts"))
+  assert.ok(crInput.prompt.includes("Verification: Post-edit verification: PASSED"))
+  // Idempotent: existing marker prevents duplicate preload.
+  const once = crInput.prompt
+  await h.invoke("execute.before", crBefore)
+  assert.equal(crInput.prompt, once)
+  assert.equal(crInput.prompt.split("[ab-mode Preloaded Review Context]").length - 1, 1)
+
+  // architect-review: resolves latest coder audit via latestCoderByParent; explicit model preserved.
+  const arInput: any = {
+    agent: "architect-review",
+    prompt: `Review diff against ${plan.rel}`,
+    model: "google/gemini-2.5-pro",
+  }
+  await h.invoke("execute.before", {
+    sessionID: ROOT_ID,
+    tool: "subagent",
+    input: arInput,
+    callID: "call-p2-ar",
+    messageID: "msg_p2_ar",
+  })
+  assert.equal(arInput.model, "google/gemini-2.5-pro")
+  assert.ok(arInput.prompt.includes("[ab-mode Preloaded Review Context]"))
+  assert.ok(arInput.prompt.includes("git diff --stat:"))
+  assert.ok(arInput.prompt.includes("src/a.ts"))
+  assert.ok(arInput.prompt.includes("Post-edit verification: PASSED"))
+
+  // plan-review-arch: [exists]/[new] tags, globs never stat'ed, verify commands + guidance.
+  const reviewPlan = writePlan(
+    h,
+    "p2-plan-review.md",
+    ["src/a.ts", "src/new.ts", "src/future.ts", "src/**/*.ts"],
+    ["npm test"],
+  )
+  const prInput: any = {
+    agent: "plan-review-arch",
+    prompt: `Review plan ${reviewPlan.rel}`,
+    model: "google/gemini-2.5-pro",
+  }
+  await h.invoke("execute.before", {
+    sessionID: ROOT_ID,
+    tool: "subagent",
+    input: prInput,
+    callID: "call-p2-pr",
+    messageID: "msg_p2_pr",
+  })
+  assert.equal(prInput.model, "google/gemini-2.5-pro")
+  assert.ok(prInput.prompt.includes("[ab-mode Preloaded Review Context]"))
+  assert.ok(prInput.prompt.includes("Allowed Files (4):"))
+  assert.ok(prInput.prompt.includes("  - [exists] src/a.ts"))
+  assert.ok(prInput.prompt.includes("  - [exists] src/new.ts"))
+  assert.ok(prInput.prompt.includes("  - [new] src/future.ts"))
+  assert.ok(prInput.prompt.includes("  - [glob] src/**/*.ts"))
+  assert.ok(!prInput.prompt.includes("[new] src/**/*.ts"))
+  assert.ok(prInput.prompt.includes("Verification Commands (1):"))
+  assert.ok(prInput.prompt.includes("  - npm test"))
+  assert.ok(prInput.prompt.includes("Read-only navigation index"))
+
+  // All-glob plan end-to-end: [glob] tag only, never [new] on a glob pattern.
+  const globPlan = writePlan(h, "p2-glob-plan.md", ["src/**/*.ts", "tests/?.test.ts"], ["npm test"])
+  const globInput: any = { agent: "plan-review-impl", prompt: `Review plan ${globPlan.rel}` }
+  await h.invoke("execute.before", {
+    sessionID: ROOT_ID,
+    tool: "subagent",
+    input: globInput,
+    callID: "call-p2-pr-glob",
+    messageID: "msg_p2_pr_glob",
+  })
+  assert.ok(globInput.prompt.includes("Allowed Files (2):"))
+  assert.ok(globInput.prompt.includes("  - [glob] src/**/*.ts"))
+  assert.ok(!globInput.prompt.includes("[new] src/**/*.ts"))
+})
+
+test("Phase 2 blind-review preload degrades silently outside a git repo", async (t) => {
+  const h = await setupHarness(t, {
+    config: { language: "en", strictScope: false, freshCoderReview: false, autoWatchdog: false },
+  })
+  makeRoot(h)
+  await h.activateAB(ROOT_ID)
+  const input: any = {
+    agent: "architect-review",
+    prompt: "Review the code changes",
+    model: "google/gemini-2.5-pro",
+  }
+  await h.invoke("execute.before", {
+    sessionID: ROOT_ID,
+    tool: "subagent",
+    input,
+    callID: "call-p2-nongit",
+    messageID: "msg_p2_nongit",
+  })
+  // No git repo, no coder audit, no plan => no preload block, prompt untouched, explicit model kept.
+  assert.equal(input.model, "google/gemini-2.5-pro")
+  assert.equal(input.prompt, "Review the code changes")
+  assert.ok(!input.prompt.includes("[ab-mode Preloaded Review Context]"))
+})
+
+test("Phase 2 coder wall-time/slow-tool breakdown, deduplicated parallel intervals, and heavy reuse advisory", async (t) => {
+  const h = await setupHarness(t, {
+    config: { language: "en", strictScope: false, freshCoderReview: false, autoWatchdog: false },
+  })
+  const plan = writePlan(h, "p2-slow.md", ["src/a.ts"], ["npm test"])
+  makeRoot(h)
+  await h.activateAB(ROOT_ID)
+  await dispatchCoder(h, { childID: CODER_ID, prompt: `Execute ${plan.rel}`, callID: "call-p2-slow" })
+
+  const realNow = Date.now
+  try {
+    let fakeNow = realNow()
+    Date.now = () => fakeNow
+    // Single 65s slow shell tool -> slow-tools record + wall-time breakdown line.
+    const slowBefore = { sessionID: CODER_ID, tool: "shell", input: { command: "npm test" } }
+    await h.invoke("execute.before", slowBefore)
+    fakeNow += 65_000
+    const slowAfter: any = {
+      sessionID: CODER_ID,
+      tool: "shell",
+      input: { command: "npm test" },
+      status: "completed",
+      result: { output: "10 passed", metadata: { exitCode: 0 } },
+      messageID: "msg_p2_slow",
+    }
+    await h.invoke("execute.after", slowAfter)
+    let text = await auditText(h)
+    assert.match(text, /- Execution telemetry: /)
+    assert.match(text, /- Tool wall-time breakdown: tools 1m05s \/ model\+wait 0s; slow \(>=60s\): shell: npm test \(1m05s\)/)
+    // Existing regex-locked audit lines remain byte-for-byte intact.
+    assert.match(text, /- Post-edit build\/test\/lint run: PASSED/)
+    assert.match(text, /- Plan Section 7 commands after last edit: ALL 1 ran & passed/)
+
+    // 20s model/wait idle + parallel 30s tools (2 concurrent): wall time must be deduplicated (65+30=95s),
+    // not summed per tool (65+60=125s), so model+wait stays 20s.
+    fakeNow += 20_000
+    await h.invoke("execute.before", { sessionID: CODER_ID, tool: "shell", input: { command: "cat a" } })
+    await h.invoke("execute.before", { sessionID: CODER_ID, tool: "shell", input: { command: "cat b" } })
+    fakeNow += 30_000
+    await h.invoke("execute.after", {
+      sessionID: CODER_ID,
+      tool: "shell",
+      input: { command: "cat a" },
+      status: "completed",
+      result: { output: "a" },
+      messageID: "msg_p2_par_a",
+    })
+    await h.invoke("execute.after", {
+      sessionID: CODER_ID,
+      tool: "shell",
+      input: { command: "cat b" },
+      status: "completed",
+      result: { output: "b" },
+      messageID: "msg_p2_par_b",
+    })
+    text = await auditText(h)
+    assert.match(text, /- Tool wall-time breakdown: tools 1m35s \/ model\+wait 20s/)
+  } finally {
+    Date.now = realNow
+  }
+
+  // Heavy coder reuse (>=35 turns) appends a non-blocking REUSE NOTE on dispatch, without denying.
+  for (let i = 0; i < 35; i++) {
+    await coderTool(h, CODER_ID, "read", { path: "src/a.ts" }, { output: "source" })
+  }
+  const reuse = await dispatchCoder(h, {
+    childID: CODER_ID,
+    prompt: `Execute ${plan.rel}`,
+    callID: "call-p2-reuse",
+    input: {
+      agent: "coder",
+      prompt: `Execute ${plan.rel}`,
+      description: "reuse",
+      sessionID: CODER_ID,
+    },
+  })
+  const reuseOut = JSON.stringify(reuse.afterEvent.result)
+  assert.ok(reuseOut.includes("[ab-mode] Coder Round"))
+  assert.ok(reuseOut.includes("[ab-mode REUSE NOTE]"))
+  assert.match(reuseOut, /\d+ turns/)
+})
+
+test("Phase 2 heavy reuse RPC path: 25-35 turns checks normalized ctx.session.context usage", async (t) => {
+  const h = await setupHarness(t, {
+    config: { language: "en", strictScope: false, freshCoderReview: false, autoWatchdog: false },
+  })
+  const plan = writePlan(h, "p2-reuse-rpc.md", ["src/a.ts"], ["npm test"])
+  makeRoot(h)
+  await h.activateAB(ROOT_ID)
+  const CODER2 = "ses_coder00002"
+  await dispatchCoder(h, { childID: CODER2, prompt: `Execute ${plan.rel}`, callID: "call-p2-rpc-init" })
+  for (let i = 0; i < 25; i++) {
+    await coderTool(h, CODER2, "read", { path: "src/a.ts" }, { output: "source" })
+  }
+  // Wrapped `{ data: [...] }` shape with `role` + `metadata.tokens` (no top-level tokens/type).
+  h.contextHandler = async ({ sessionID }) =>
+    sessionID === CODER2
+      ? {
+          data: [
+            {
+              role: "assistant",
+              metadata: { tokens: { input: 100_000, cache: { read: 30_000 } } },
+            },
+          ],
+        }
+      : []
+  const beforeCtxCalls = h.contextCalls.filter((c) => c.sessionID === CODER2).length
+  const reuse = await dispatchCoder(h, {
+    childID: CODER2,
+    prompt: `Execute ${plan.rel}`,
+    callID: "call-p2-rpc-reuse",
+    input: {
+      agent: "coder",
+      prompt: `Execute ${plan.rel}`,
+      description: "reuse rpc",
+      sessionID: CODER2,
+    },
+  })
+  h.contextHandler = undefined
+  assert.equal(h.contextCalls.filter((c) => c.sessionID === CODER2).length, beforeCtxCalls + 1)
+  const out = JSON.stringify(reuse.afterEvent.result)
+  assert.ok(out.includes("[ab-mode REUSE NOTE]"))
+  assert.ok(out.includes("130k"))
+  assert.ok(out.includes("25 turns"))
+})
+
+test("Phase 2 prompt contract: mandatory tokens preserved and Architect/Investigator prompts shortened", async (t) => {
+  const h = await setupHarness(t, { config: { language: "zh", autoWatchdog: false } })
+  const textOf = (id: string): string => {
+    const val = h.agentInstructions.get(id)
+    if (typeof val === "string") return val
+    return val?.selected ?? ""
+  }
+  const architect = textOf("architect")
+  const investigator = textOf("investigator")
+  const coder = textOf("coder")
+  const coderReview = textOf("coder-review")
+  const architectReview = textOf("architect-review")
+  const planReviewArch = textOf("plan-review-arch")
+  const planReviewImpl = textOf("plan-review-impl")
+
+  // Length ceilings (>=1,200 chars saved vs 20,412 / 19,822 baselines).
+  assert.ok(architect.length <= 19_200, `architect prompt too long: ${architect.length}`)
+  assert.ok(investigator.length <= 18_600, `investigator prompt too long: ${investigator.length}`)
+  assert.ok(20412 - architect.length >= 1200, `architect saved only ${20412 - architect.length}`)
+  assert.ok(19822 - investigator.length >= 1200, `investigator saved only ${19822 - investigator.length}`)
+
+  const sharedTokens = [
+    "coder",
+    "explore",
+    "coder-review",
+    "architect-review",
+    "plan-review-arch",
+    "plan-review-impl",
+    "ab-mode-state",
+    "ab_update_config",
+    "ab_inspect_subagent",
+    "ab_interrupt_subagent",
+    "## Post-Review Supplement & Final Outcome",
+    "Allowed Files",
+    "Verification Commands",
+    "[ab-mode WATCHDOG]",
+    "[ab-mode Objective Coder Audit",
+    "[ab-mode] Coder Round N/M dispatched",
+    "Remaining optional rounds",
+    '"继续"',
+    '"再加 N 轮"',
+    "git status -sb",
+    "150",
+    "300",
+    "8",
+    "6",
+    "30",
+    "20",
+  ]
+  for (const token of sharedTokens) {
+    assert.ok(architect.includes(token), `architect missing token: ${token}`)
+    assert.ok(investigator.includes(token), `investigator missing token: ${token}`)
+  }
+  // Hard-denies wording corrected (no stale confirmation escalation prose).
+  assert.ok(architect.includes("hard-denies such shell commands"))
+  assert.ok(investigator.includes("hard-denies such shell commands"))
+  assert.ok(!architect.includes("escalates such shell commands to an explicit user confirmation"))
+  assert.ok(!investigator.includes("escalates such shell commands to an explicit user confirmation"))
+  // Role-specific tokens.
+  for (const token of ["100", "Compact 4-Section", "Full 8-Section", "Fast Incremental Check", "Full Gate Check"]) {
+    assert.ok(architect.includes(token), `architect missing role token: ${token}`)
+  }
+  for (const token of ["[REVIEW_MODE: ROOT_CAUSE_FORENSICS]", "Root-Cause Confidence", "Hypothesis", "Reproduction & Verification Commands"]) {
+    assert.ok(investigator.includes(token), `investigator missing role token: ${token}`)
+  }
+  assert.ok(!investigator.includes("Compact 4-Section"), "investigator must not carry Architect 4-section plan text")
+  assert.ok(!investigator.includes("<100"), "investigator must not carry Architect <100-line sizing text")
+  assert.ok(coder.includes("Fast Incremental Check") && coder.includes("Full Gate Check"))
+  // Reviewer/Coder verdict + nudge tokens.
+  const reviewerAndCoder = [coder, coderReview, architectReview, planReviewArch, planReviewImpl].join("\n")
+  for (const token of ["Verdict", "PASS", "CHANGES_REQUESTED", "CLEAN", "FIX_NEEDED", "[ab-mode STEP BUDGET]", "[ab-mode STAGE A SELF-REFLECTION]"]) {
+    assert.ok(reviewerAndCoder.includes(token), `reviewer/coder prompts missing token: ${token}`)
+  }
+})
+
+test("Phase 2 serial-batch tip: 3 consecutive single execute/read-only shell turns fire once; parallel turn resets; /ab clears", async (t) => {
+  const h = await setupHarness(t, {
+    config: { language: "en", autoWatchdog: false, freshCoderReview: false },
+  })
+  makeRoot(h)
+  await h.activateAB(ROOT_ID)
+
+  const runTurn = async (
+    msgID: string,
+    tool: string,
+    input: Record<string, any>,
+    result: any = { output: "ok" },
+  ): Promise<string> => {
+    await h.invoke("execute.before", { sessionID: ROOT_ID, tool, input, messageID: msgID })
+    const afterEvent: any = {
+      sessionID: ROOT_ID,
+      tool,
+      input,
+      messageID: msgID,
+      status: "completed",
+      result,
+    }
+    await h.invoke("execute.after", afterEvent)
+    return JSON.stringify(afterEvent.result)
+  }
+
+  assert.ok(!(await runTurn("msg_s1", "execute", { command: "echo one" })).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_s2", "execute", { command: "echo two" })).includes("[ab-mode PARALLEL TIP]"))
+  const third = await runTurn("msg_s3", "shell", { command: "cat package.json" })
+  assert.ok(third.includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(third.includes("Promise.allSettled"))
+  assert.ok(third.includes("dependent serial steps unchanged"))
+  // One-shot: 4th single turn does not repeat the tip.
+  assert.ok(!(await runTurn("msg_s4", "execute", { command: "echo four" })).includes("[ab-mode PARALLEL TIP]"))
+
+  // /ab same-session reset clears nudged + streak state.
+  const abCommand = h.commandDefs.get("ab")
+  assert.ok(abCommand)
+  await abCommand.execute({ sessionID: ROOT_ID, prompt: { text: "--medium" }, delivery: {} })
+  assert.ok(!(await runTurn("msg_r1", "execute", { command: "echo r1" })).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_r2", "execute", { command: "echo r2" })).includes("[ab-mode PARALLEL TIP]"))
+  const resetThird = await runTurn("msg_r3", "execute", { command: "echo r3" })
+  assert.ok(resetThird.includes("[ab-mode PARALLEL TIP]"))
+
+  // Reset again, then a 2-tool parallel turn (same messageID) must never false-fire and resets streak.
+  await abCommand.execute({ sessionID: ROOT_ID, prompt: { text: "--medium" }, delivery: {} })
+  await h.invoke("execute.before", { sessionID: ROOT_ID, tool: "execute", input: { command: "echo p1" }, messageID: "msg_p" })
+  await h.invoke("execute.before", { sessionID: ROOT_ID, tool: "execute", input: { command: "echo p2" }, messageID: "msg_p" })
+  const parA: any = {
+    sessionID: ROOT_ID,
+    tool: "execute",
+    input: { command: "echo p1" },
+    messageID: "msg_p",
+    status: "completed",
+    result: { output: "p1" },
+  }
+  await h.invoke("execute.after", parA)
+  assert.ok(!JSON.stringify(parA.result).includes("[ab-mode PARALLEL TIP]"))
+  const parB: any = {
+    sessionID: ROOT_ID,
+    tool: "execute",
+    input: { command: "echo p2" },
+    messageID: "msg_p",
+    status: "completed",
+    result: { output: "p2" },
+  }
+  await h.invoke("execute.after", parB)
+  assert.ok(!JSON.stringify(parB.result).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_q1", "execute", { command: "echo q1" })).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_q2", "execute", { command: "echo q2" })).includes("[ab-mode PARALLEL TIP]"))
+  const afterParallelThird = await runTurn("msg_q3", "execute", { command: "echo q3" })
+  assert.ok(afterParallelThird.includes("[ab-mode PARALLEL TIP]"))
+
+  // A failed/result-less turn in between breaks the consecutive-single streak (R2-3).
+  await abCommand.execute({ sessionID: ROOT_ID, prompt: { text: "--medium" }, delivery: {} })
+  assert.ok(!(await runTurn("msg_f1", "execute", { command: "echo f1" })).includes("[ab-mode PARALLEL TIP]"))
+  await h.invoke("execute.before", {
+    sessionID: ROOT_ID,
+    tool: "execute",
+    input: { command: "echo f2" },
+    messageID: "msg_f2",
+  })
+  const failedTurn: any = {
+    sessionID: ROOT_ID,
+    tool: "execute",
+    input: { command: "echo f2" },
+    messageID: "msg_f2",
+    status: "failed",
+    result: { output: "boom" },
+  }
+  await h.invoke("execute.after", failedTurn)
+  assert.ok(!JSON.stringify(failedTurn.result).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_f3", "execute", { command: "echo f3" })).includes("[ab-mode PARALLEL TIP]"))
+  assert.ok(!(await runTurn("msg_f4", "execute", { command: "echo f4" })).includes("[ab-mode PARALLEL TIP]"))
+  const afterFailedThird = await runTurn("msg_f5", "execute", { command: "echo f5" })
+  assert.ok(afterFailedThird.includes("[ab-mode PARALLEL TIP]"))
 })

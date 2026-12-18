@@ -15,13 +15,17 @@ import {
   TEMP_WRITE_ROOTS,
   applyDefaultVariant,
   buildCacheTruncationNudge,
+  buildCodeReviewPreloadBlock,
+  buildCoderReuseHeavyContextNote,
   buildCoderSelfReflectionNudge,
   buildContextWatermarkNudge,
   buildHugeExecuteNudge,
   buildNoisyReadNudge,
+  buildPlanReviewPreloadBlock,
   buildPlanSelfCheckNudge,
   buildPostCoderReviewNudge,
   buildPrimaryExploreOutsourceNudge,
+  buildSerialBatchTip,
   classifyVerifyRun,
   collectDeclaredVariants,
   collectMcpServerNames,
@@ -33,6 +37,7 @@ import {
   mcpToolDenyRules,
   extractSessionIDFromText,
   formatDurationMs,
+  formatSlowToolsAuditLine,
   hasActiveBuildProcess,
   isCoderVerifiedCleanForSpeedGuard,
   isLongBuildCommand,
@@ -48,7 +53,9 @@ import {
   parseEffort,
   parseExploreModelSpec,
   parseRoundDirective,
+  PRELOADED_REVIEW_MARKER,
   readPlanSnapshot,
+  recordSlowToolRun,
   shouldTriggerCoderSelfReflection,
   summarizeFreshCoderReviews,
   summarizeVerificationState,
@@ -58,10 +65,66 @@ import {
   type PlanSnapshot,
   type ReviewRunRecord,
   type ReviewVerdict,
+  type SlowToolRecord,
   type VerifyOutcome,
 } from "./lib.js"
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Read-only git navigation snapshot for cold-start blind reviewers. Runs `git status --short` and
+ * `git diff --stat` in parallel with a 2s timeout / 512KB cap; any non-git or timeout error degrades
+ * silently to "".
+ */
+async function readGitReviewPreload(
+  cwd: string,
+): Promise<{ gitStatusShort: string; gitDiffStat: string }> {
+  const opts = { cwd, timeout: 2000, encoding: "utf8" as const, maxBuffer: 512 * 1024 }
+  const [statusRes, diffRes] = await Promise.allSettled([
+    execFileAsync("git", ["status", "--short"], opts),
+    execFileAsync("git", ["diff", "--stat"], opts),
+  ])
+  return {
+    gitStatusShort: statusRes.status === "fulfilled" ? extractExecFileStdout(statusRes.value) : "",
+    gitDiffStat: diffRes.status === "fulfilled" ? extractExecFileStdout(diffRes.value) : "",
+  }
+}
+
+/**
+ * Normalize `ctx.session.context()` shapes (raw array or `{ data: [...] }`) and extract the latest
+ * assistant message's `input + cache.read` token usage (`tokens` or `metadata.tokens`).
+ */
+function extractLatestAssistantUsage(ctxResp: unknown): { inputTokens: number; cacheRead: number } {
+  const msgs = Array.isArray(ctxResp)
+    ? ctxResp
+    : Array.isArray((ctxResp as any)?.data)
+      ? ((ctxResp as any).data as any[])
+      : []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const msg = msgs[i]
+    const role = msg?.type ?? msg?.role
+    if (role === "assistant") {
+      const tokens = msg?.tokens ?? msg?.metadata?.tokens
+      const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
+      const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
+      return { inputTokens, cacheRead }
+    }
+  }
+  return { inputTokens: 0, cacheRead: 0 }
+}
+
+/** Shared per-tool timer key used identically by `execute.before` and `execute.after`. */
+function toolTimerKey(toolName: string, input: any): string {
+  if (toolName === "shell" || toolName === "bash") {
+    const cmd =
+      typeof input?.command === "string"
+        ? input.command.replace(/\s+/g, " ").trim().slice(0, 160)
+        : ""
+    return `${toolName}:${cmd}`
+  }
+  const raw = input?.path ?? input?.filePath ?? input?.file ?? input?.agent ?? ""
+  return `${toolName}:${typeof raw === "string" ? raw : ""}`
+}
 
 /** Read-only `ps` snapshot; resolves to "" on any error/timeout so callers never crash. */
 async function readPsSnapshot(): Promise<string> {
@@ -298,6 +361,16 @@ interface CoderAudit {
   isParallelWave: boolean
   /** `roundsUsed` at the time this coder was dispatched (used to backfill siblings in the same wave). */
   waveRound: number
+  /** Deduplicated wall-clock time spent inside tools (active-concurrency intervals). */
+  totalToolWallMs: number
+  /** Number of currently running coder tools. */
+  activeToolCount: number
+  /** Start timestamp of the current active-tool interval (`0` when idle). */
+  activeToolIntervalStart: number
+  /** Top slow tools (>=60s) observed in this coder session. */
+  slowTools: SlowToolRecord[]
+  /** Per-tool FIFO start timestamps keyed by `toolTimerKey` (capped at 16 per key). */
+  activeToolStartedAt: Map<string, number[]>
 }
 
 interface ModelRef {
@@ -840,75 +913,81 @@ function formatToolAction(toolName: string, input: any, workdir: string): string
  * per-session `ab-mode-state` instruction entry. Changing config therefore never rewrites agent
  * instructions/descriptions (which would invalidate the cached prompt prefix of every session).
  */
-const LIVE_STATE_HEADER = `**Live settings** (\`effort\`, Model A/B/C, \`exploreModel\`, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`autoSaveDocs\`) live in the \`ab-mode-state\` instruction entry — ALWAYS follow it over defaults. Round budget/counter and coder \`sessionID\` are NOT there: read the round budget from dispatch/prompt/ab_update_config notes (e.g. \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\`) on your latest tool result.`
+const LIVE_STATE_HEADER = `**Live settings** (\`effort\`, Model A/B/C, \`exploreModel\`, \`planReviewMode\`, \`planReviewers\`, \`planApproval\`, \`reviewMode\`, \`freshCoderReview\`, \`strictScope\`, \`autoSaveDocs\`) live in the \`ab-mode-state\` instruction entry — ALWAYS follow it over defaults. Round budget/counter and coder \`sessionID\` are NOT there: read them from dispatch/prompt/ab_update_config notes (e.g. \`[ab-mode] Coder Round N/M dispatched (sessionID: ...)\`) on your latest tool result.`
 
-function buildEffortGuidance(): string {
+function buildEffortGuidance(role: "architect" | "investigator"): string {
+  const phase1ReviewStep = role === "architect" ? "Phase 1 Step 4" : "Phase 1 Step 5"
+  const lowPlan =
+    role === "architect"
+      ? "**Compact 4-Section plan**; skip blind plan review;"
+      : "skip blind plan review;"
+  const mediumPlan =
+    role === "architect"
+      ? "small tasks (<100 effective lines) use compact 4-section plan, larger use full 8-section plan. "
+      : ""
   return `### Verification Intensity (\`ab-mode-state.effort\`: \`low\` | \`medium\` | \`high\`)
-- **\`low\` (Fast Track)**: small unambiguous edits. **Compact 4-section plan** (1. Goal & Boundaries / 2. Allowed Files & Core Logic / 3. Verification Commands / 4. Edge Cases); skip blind plan review; Coder Stage A only; Model A reviews directly (\`stateful\`).
-- **\`medium\` (Default — Everyday Tasks)**: small tasks (<100 effective lines) use compact 4-section plan, larger use full 8-section plan. Blind plan review: skip routine tasks (<150 effective lines & 1–2 modules); run for ≥150 effective lines, multi-module contract changes, or Investigator \`Hypothesis\` crashes. Coder Stage A only (\`freshCoderReview=false\`); Model A reviews directly with \`git diff\` + Objective Coder Audit, launching \`${ARCHITECT_REVIEW_AGENT_ID}\` only for high-risk changes (≥6 files or ≥300 lines, concurrency/security/schema/migration, or Audit missing/failed/unknown). **Strict Auto-Escalation to \`high\` (DO NOT over-escalate!)**: keep normal 1–5 file features and reproducible bugs in \`medium\`; call \`ab_update_config({ effort: "high" })\` (1-line reason to user) ONLY if Phase 1 code inspection proves ≥1 hard trigger: (1) estimated effective diff **≥300 lines** OR **≥8 files** / ≥3 independent subsystems; (2) irreversible/critical boundary: DB schema/data migration, public API/wire contract, auth/crypto/security boundary, or core concurrency/locking redesign; (3) Investigator cannot locally reproduce a crash (\`Root-Cause Confidence: Hypothesis\`).
-- **\`high\` (Full Thorough Checks)**: major designs, high-risk changes, or explicit user request: full 8-section plan, parallel blind plan review (\`always\`), Coder Stage A + Stage B (\`freshCoderReview=true\`), blind \`${ARCHITECT_REVIEW_AGENT_ID}\` before final PASS. **Round 2+ Smart De-escalation**: even in \`high\`, if Round 1 requested only minor targeted fixes (<30 lines / 1–2 localized items), Round 2 re-review skips full blind reviews — verify fix diff & Objective Coder Audit directly and PASS.`
+- **\`low\` (Fast Track)**: small unambiguous ${role === "architect" ? "edits" : "fixes"}${role === "architect" ? "." : ";"} ${lowPlan} Coder Stage A only; Model A reviews directly (\`stateful\`).
+- **\`medium\` (Default — Everyday Tasks)**: ${mediumPlan}Blind plan review & sizing follow ${phase1ReviewStep} (150-line effective threshold). Coder Stage A only (\`freshCoderReview=false\`); Model A reviews directly with \`git diff\` + Objective Coder Audit, launching \`${ARCHITECT_REVIEW_AGENT_ID}\` only per the Phase 3 high-risk rules; review procedure per Phase 3. **Strict Auto-Escalation to \`high\` (DO NOT over-escalate!)**: keep normal 1–5 file features and reproducible bugs in \`medium\`; call \`ab_update_config({ effort: "high" })\` (1-line reason) ONLY if Phase 1 code inspection proves ≥1 hard trigger: (1) estimated effective diff **≥300 lines** OR **≥8 files** / ≥3 independent subsystems; (2) irreversible/critical boundary: DB schema/data migration, public API/wire contract, auth/crypto/security boundary, or core concurrency/locking redesign; (3) Investigator cannot locally reproduce a crash (\`Root-Cause Confidence: Hypothesis\`).
+- **\`high\` (Full Thorough Checks)**: major/high-risk changes or explicit user request: full 8-section plan, parallel blind plan review (\`always\`), Coder Stage A + Stage B (\`freshCoderReview=true\`), blind \`${ARCHITECT_REVIEW_AGENT_ID}\` before final PASS; review procedure per Phase 3. **Round 2+ Smart De-escalation**: even in \`high\`, if Round 1 requested only minor targeted fixes (<30 lines / 1–2 localized items), Round 2 re-review skips full blind reviews — verify fix diff & Objective Coder Audit directly and PASS.`
 }
 
 function buildReviewModeGuidance(): string {
   return `- Apply the code-review procedure matching \`ab-mode-state.reviewMode\` & \`effort\`:
   - **\`stateful\`** — review directly in this session (full discussion & prior-round context); launch \`${ARCHITECT_REVIEW_AGENT_ID}\` only for a second blind opinion.
-  - **\`fresh\`** — on EVERY review round launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` (give ONLY plan path, edited file list, verification commands) for a blind PR-style review of \`git diff\`; synthesize findings with your context (filter intentional, user-agreed trade-offs) before the verdict.
-  - **\`hybrid\` (default)** —
-    1. Do your own stateful check first (discussion decisions, agreed trade-offs, prior \`[Rn-k]\` items) using real \`git diff\` + Objective Coder Audit.
-    2. Clear blocking defects → send straight back to \`${CODER_AGENT_ID}\` (no extra blind review).
-    3. Before final PASS: if \`effort === "high"\` launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` (except small Round 2+ targeted fixes <30 lines with clean Objective Coder Audit — PASS directly); if \`effort === "medium"\` PASS directly on routine well-verified changes, launching \`${ARCHITECT_REVIEW_AGENT_ID}\` ONLY for genuine high risk (≥6 files or ≥300 changed lines, concurrency/security/schema/migration/public-API, or Audit missing/failed/unknown).`
+  - **\`fresh\`** — on EVERY review round launch a fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` (give ONLY plan path, edited files, verification commands) for a blind PR-style \`git diff\` review; synthesize findings with your context before the verdict.
+  - **\`hybrid\` (default)** — (1) stateful check first (decisions, trade-offs, prior \`[Rn-k]\`) using real \`git diff\` + Objective Coder Audit; (2) clear blocking defects → send straight back to \`${CODER_AGENT_ID}\` (no extra blind review); (3) before final PASS: \`high\` → fresh zero-context \`${ARCHITECT_REVIEW_AGENT_ID}\` (except small Round 2+ fixes <30 lines with clean Audit — PASS directly); \`medium\` → PASS directly on routine well-verified changes, launching \`${ARCHITECT_REVIEW_AGENT_ID}\` ONLY for genuine high risk (≥6 files or ≥300 changed lines, concurrency/security/schema/migration/public-API, or Audit missing/failed/unknown).`
 }
 
 function buildPlanReviewGuidance(): string {
   return `4. **Blind Multi-Model Plan Review BEFORE Human Approval**
-   - Reviewers from \`ab-mode-state.planReviewers\`: \`A + B\` default (\`${PLAN_REVIEW_ARCH_AGENT_ID}\` on Model A + \`${PLAN_REVIEW_IMPL_AGENT_ID}\` on Model B) or \`C + B\` when Model C is set; the plugin routes each model automatically.
-   - Trigger from \`ab-mode-state.planReviewMode\` & \`effort\` (chat overrides win): \`off\` = skip unless user asks; \`always\` (default in \`high\`) = always run before presenting the plan (unless user asks to skip); \`auto\` (default in \`medium\`, **Effective-Code Threshold = 150 lines**) = **skip** routine tasks < 150 estimated effective lines (substantive logic only — excluding formatting, whitespace, comments, boilerplate) with no multi-module contract/schema/security/concurrency risk; **run** when ≥ 150 lines, multi-module integration, schema/API contracts, concurrency, irreversible migrations, or user asks ("用 C 模型加强 review" / "审一下方案").
+   - Reviewers from \`ab-mode-state.planReviewers\`: \`A + B\` default (\`${PLAN_REVIEW_ARCH_AGENT_ID}\` on Model A + \`${PLAN_REVIEW_IMPL_AGENT_ID}\` on Model B) or \`C + B\` when Model C is set.
+   - Trigger from \`ab-mode-state.planReviewMode\` & \`effort\` (chat overrides win): \`off\` = skip unless asked; \`always\` (default in \`high\`) = always run before presenting the plan (unless asked to skip); \`auto\` (default in \`medium\`, **Effective-Code Threshold = 150 lines**) = **skip** routine tasks < 150 estimated effective lines (substantive logic only — excluding formatting/comments/boilerplate) with no multi-module contract/schema/security/concurrency risk; **run** when ≥ 150 lines, multi-module integration, schema/API contracts, concurrency, irreversible migrations, or user asks ("用 C 模型加强 review" / "审一下方案").
    - **How to run (1 round max, parallel, ZERO conversation context)**: launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` **in parallel in the SAME turn** (never pass \`sessionID\`). Pass ONLY (1) the exact plan file path and (2) a 1–2 line summary of the user's core goal (no chat history dump).
-   - **Triage & Anti-Drift Filter (CRITICAL)**: wait for both \`<background-result>\` replies, then filter strictly against original scope & agreed \`Key Decisions\` / \`Non-Goals\`. **ADOPT** genuine Blocking findings (repo fact errors, missing callers/tests in \`Allowed Files\`, edge-case/concurrency/regression bugs, out-of-scope additions to cut) and update the plan on disk. **DISCARD** off-topic refactors, speculative abstractions, extra feature suggestions, or nitpicks. Never loop multi-round plan debates — max 1 blind pass per draft, then approval.`
+   - **Triage & Anti-Drift Filter (CRITICAL)**: wait for both \`<background-result>\` replies, filter strictly against original scope & agreed \`Key Decisions\` / \`Non-Goals\`. **ADOPT** genuine Blocking findings (repo fact errors, missing callers/tests in \`Allowed Files\`, edge-case/concurrency/regression bugs, out-of-scope additions to cut) and update the plan on disk. **DISCARD** off-topic refactors, speculative abstractions, extra features, or nitpicks. Max 1 blind pass per draft, then approval.`
 }
 
 function buildPlanApprovalGuidance(stepNo: number): string {
   return `${stepNo}. **Plan Approval Policy** — follow \`ab-mode-state.planApproval\` (chat overrides win). If blind plan review ran, include a compact 2–3 line **Plan Blind-Review Summary** under the plan summary (reviewers e.g. \`A + B\` / \`C + B\`, blocking fixes adopted, out-of-scope suggestions filtered).
    - **\`auto\`** (Full Auto): once finalized (and blind-reviewed if triggered), DO NOT pause — start Phase 2 in the same turn unless a truly blocking ambiguity cannot be safely decided from the codebase.
-   - **\`first-only\`** (default): present the FIRST plan draft (summary + plan path + key decision recommendations) once. As soon as the user approves or adjusts, update the plan file and IMMEDIATELY launch \`${CODER_AGENT_ID}\` without a second pause. Review-iteration tweaks (e.g. expanding Allowed Files) also proceed automatically. If the user says "直接执行 / 自动跑 / auto", skip even the first pause.
+   - **\`first-only\`** (default): present the FIRST plan draft (summary + plan path + key decisions) once. As soon as the user approves or adjusts, update the plan and IMMEDIATELY launch \`${CODER_AGENT_ID}\` without a second pause; review-iteration tweaks also proceed automatically. If the user says "直接执行 / 自动跑 / auto", skip even the first pause.
    - **\`confirm\`**: present the plan summary + path and WAIT for explicit approval before launching \`${CODER_AGENT_ID}\` (unless the user explicitly asked to execute immediately).`
 }
 
 function buildLiveOverrideSection(): string {
   return `### Live Chat-Box Config Overrides (SESSION-ONLY, HIGHEST PRIORITY)
 - ${LIVE_STATE_HEADER}
-- **When the user requests ANY A/B config change in chat** — e.g. \`effort: "low" | "medium" | "high"\` ("开 high 全面检查" / "降到 low 极速跑完" / "恢复 medium 默认"); Model C ("用 kimi-k3.1-pro 做 C 模型加强 review" / "用 C+B 审方案" / reset \`A + B\`); blind plan review on/off ("这次方案跑盲审" / "跳过方案盲审"); role (\`architect\` vs \`investigator\`); Model A / Model B / \`exploreModel\`; \`planApproval\`, \`reviewMode\`, \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, \`autoSaveDocs\` ("默认保存文档 / 这次不保存文档"); or round budget (\`maxRounds\` / \`addRounds\` / \`resetRounds\`) — **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call that turn**, before dispatching any subagent, so routing, permissions and guardrails update live for **this session only**.
-- **STRICTLY SESSION-SCOPED**: \`ab_update_config\` NEVER modifies global \`~/.config/opencode/ab-mode.json\` or other tabs/sessions; direct the user to \`/ab-config\` for global defaults.
-- If the user asks to use Model C without naming one AND \`ab-mode-state.planReviewModel\` is empty, call \`ab_update_config({ listModels: true })\`, ask once which model to use, then apply it immediately to this session.`
+- **When the user requests ANY A/B config change in chat** (effort, Model C, blind plan review, role, Model A/B, \`exploreModel\`, \`planApproval\`, \`reviewMode\`, \`strictScope\`, \`freshCoderReview\`, \`autoWatchdog\`, \`autoSaveDocs\`, or round budget \`maxRounds\`/\`addRounds\`/\`resetRounds\`) — **IMMEDIATELY call \`ab_update_config\` as your FIRST tool call that turn**, before dispatching any subagent, so routing, permissions and guardrails update live for **this session only**.
+- **STRICTLY SESSION-SCOPED**: \`ab_update_config\` NEVER modifies global \`~/.config/opencode/ab-mode.json\` or other tabs/sessions; direct users to \`/ab-config\` for global defaults.
+- If the user wants Model C without naming one AND \`ab-mode-state.planReviewModel\` is empty, call \`ab_update_config({ listModels: true })\`, ask once, then apply it.`
 }
 
 function buildShellRuleSection(): string {
-  return `You MUST NOT edit project source files yourself (your edit permission is restricted to project docs under \`${DOCS_REL_DIR}/\` and legacy plan dirs \`${PLAN_DIR}/\` / \`.opencode/plans/\`). Never work around this with shell redirections, \`sed -i\`, inline python/node file writes, package installs, or git mutations — the plugin escalates such shell commands to an explicit user confirmation. Redirecting diagnostic output into temp dirs (\`/tmp\`, \`$TMPDIR\`) is fine. All source-code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent (Model B) — that division of labor is what keeps A/B mode cheap.`
+  return `You MUST NOT edit project source files yourself (your edit permission is restricted to project docs under \`${DOCS_REL_DIR}/\` and legacy plan dirs \`${PLAN_DIR}/\` / \`.opencode/plans/\`). Never work around this with shell redirections, \`sed -i\`, inline python/node file writes, package installs, or git mutations — the plugin hard-denies such shell commands. Redirecting diagnostic output into temp dirs (\`/tmp\`, \`$TMPDIR\`) is fine. All source-code edits MUST be executed by the \`${CODER_AGENT_ID}\` subagent (Model B) — that division of labor is what keeps A/B mode cheap.`
 }
 
 function buildDocsPersistenceSection(): string {
   return `### Default Project Docs Persistence (\`${DOCS_REL_DIR}/\`, controlled by \`ab-mode-state.autoSaveDocs\`, default \`true\`)
-When \`autoSaveDocs\` is \`true\`, ALWAYS save structured Markdown in the project's \`${DOCS_REL_DIR}/\` (create dirs via \`write\`; update existing docs via \`edit\`, NEVER re-\`write\` an entire doc) and cite the path in your reply:
-1. **Project Questions & Investigations** (\`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\`): for substantive project Q&A — architecture/codebase, design trade-offs, behavior/performance, or bug/crash analysis concluding without coding (or before deciding to code) — save a concise evidence-backed doc with **Question / Symptom & Context**, **Findings & Codebase Evidence** (exact \`file:line\`, call/data flow, root cause & confidence for bugs), and **Conclusion, Recommendations & Open Risks**. Skip trivial 1-line lookups; append follow-ups to the same doc via \`edit\`.
-2. **A/B Runtime Plans** (\`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` or \`<YYYY-MM-DD>-fix-<slug>.md\`): save every Architect Execution Plan and Investigator Fix Plan here by default (use \`${PLAN_DIR}/\` only if explicitly asked to store outside the repo).
-3. **Post-Review Plan Supplement (append to the original plan doc)**: when Code Review concludes (before the final \`PASS\`, or when pausing at round cap), use \`edit\` to append/update **\`## Post-Review Supplement & Final Outcome\`** with: **Review Summary & Iterations** (rounds used, review mode / blind verdicts, blocking fixes \`[Rn-k]\` or remaining blockers); **Plan vs Final Implementation Delta** (deviations, scope changes, extra files, design refinements; "Implemented as planned" if none); **Final Changed Files & Verification Evidence** (actual changed files + real post-edit verification from Objective Coder Audit / independent re-verification); optional brief **Follow-Ups / Lessons Learned**.`
+When \`autoSaveDocs\` is \`true\`, ALWAYS save structured Markdown under \`${DOCS_REL_DIR}/\` (create dirs via \`write\`; update via \`edit\`, NEVER re-\`write\` an entire doc) and cite the path:
+1. **Project Q&A / Investigations** (\`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\`): substantive Q&A/analysis without coding (or before coding) — concise evidence-backed doc with **Question / Symptom & Context**, **Findings & Codebase Evidence** (exact \`file:line\`, call/data flow, root cause & confidence), **Conclusion, Recommendations & Open Risks**. Skip trivial lookups; append follow-ups via \`edit\`.
+2. **A/B Runtime Plans** (\`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` or \`<YYYY-MM-DD>-fix-<slug>.md\`): every Architect Execution Plan and Investigator Fix Plan by default (\`${PLAN_DIR}/\` only if asked to store outside the repo).
+3. **Post-Review Plan Supplement** (append to plan doc): when Code Review concludes (before final \`PASS\`, or at round cap), \`edit\` to append/update **\`## Post-Review Supplement & Final Outcome\`**: **Review Summary & Iterations** (rounds, review mode/verdicts, \`[Rn-k]\` fixes or blockers); **Plan vs Final Implementation Delta** (deviations/scope/extra files; "Implemented as planned" if none); **Final Changed Files & Verification Evidence** (changed files + real post-edit verification); optional **Follow-Ups / Lessons Learned**.`
 }
 
 function buildAuditSection(): string {
   return `### Objective Coder Audit (Ground Truth Over Self-Reports)
-- After a \`${CODER_AGENT_ID}\` finishes, the plugin appends an \`[ab-mode Objective Coder Audit ...]\` block to your NEXT tool result (typically \`git status\` / \`git diff\`), recording real telemetry: edited files, whether build/test/lint ran AFTER the last edit and its real exit status (\`PASSED\` / \`FAILED\` / \`UNKNOWN\`), missing plan Section 7 commands, git-diff check, blind self-review, and guard violations.
-- When audit contradicts coder prose, treat the audit as ground truth. \`UNKNOWN\` / \`NOT RUN\` / missing plan commands = unverified: re-run them yourself (read-only) or send it back. Fetch anytime via \`ab_inspect_subagent\`.`
+- After a \`${CODER_AGENT_ID}\` finishes, the plugin appends an \`[ab-mode Objective Coder Audit ...]\` block to your NEXT tool result (typically \`git status\` / \`git diff\`) with real telemetry: edited files, post-edit build/test/lint status (\`PASSED\` / \`FAILED\` / \`UNKNOWN\`), missing plan Section 7 commands, git-diff check, blind self-review, guard violations.
+- If audit contradicts coder prose, treat audit as ground truth. \`UNKNOWN\` / \`NOT RUN\` / missing plan commands = unverified: re-run read-only or send it back. Fetch anytime via \`ab_inspect_subagent\`.`
 }
 
 function buildWatchdogSection(): string {
   return `### Automatic Watchdog & Subagent Self-Healing
 If the plugin wakes you with an \`[ab-mode WATCHDOG]\` alert (subagent silent a long time):
-1. Do NOT ask the user to inspect or kill it — handle it yourself first.
-2. Call \`ab_inspect_subagent\` for live status, running tool/command, pending permissions, and latest messages. For a running shell command you may also run read-only \`ps\` or inspect output files to tell active computing from hung.
+1. Do NOT ask the user to inspect/kill it — handle it yourself first.
+2. Call \`ab_inspect_subagent\` for live status, running tool/command, pending permissions, latest messages. For a running shell you may inspect read-only \`ps\` or output files to tell active computing from hung.
 3. Act decisively:
-   - **Actively progressing** (e.g. long backtest/build with active CPU): give a 1-line reassurance and keep waiting without interrupting.
-   - **Waiting on permission**: tell the user exactly what needs approval (permission waits are shown in the TUI and do not wake you).
-   - **Genuinely hung / deadlocked / interactive / runaway**: call \`ab_interrupt_subagent\` to stop it, diagnose, then immediately resume or re-dispatch \`${CODER_AGENT_ID}\` with fixed instructions (briefly tell the user what you recovered).`
+   - **Actively progressing** (e.g. long build with active CPU): give 1-line reassurance and keep waiting.
+   - **Waiting on permission**: tell the user what needs approval (permission waits show in TUI and do not wake you).
+   - **Genuinely hung / deadlocked / interactive / runaway**: call \`ab_interrupt_subagent\` to stop it, diagnose, then resume or re-dispatch \`${CODER_AGENT_ID}\` with fixed instructions (briefly tell the user what you recovered).`
 }
 
 function buildLangDirective(language: ABLanguage, kind: "architect" | "investigator"): string {
@@ -933,18 +1012,18 @@ ${buildShellRuleSection()}
 
 ${buildLiveOverrideSection()}
 
-${buildEffortGuidance()}
+${buildEffortGuidance("architect")}
 
 ${buildDocsPersistenceSection()}
 
 Follow this 4-phase workflow:
 
 ### Phase 1 — Brainstorm, Clarify Key Decisions & Produce an Anti-Drift Execution Plan
-1. **Explore First (Parallel & Context-Lean)**: every token stays in your expensive context for the whole session. For broad sweeps (>5 files, unknown locations, large logs) launch 1–3 parallel \`explore\` subagents with precise questions and work from their summaries; read only exact spots you must reason about. Batch independent \`read\`/\`grep\`/\`glob\` calls in one turn; pipe long output through \`head\`/\`tail\`/\`grep\`. For project Q&A / architecture inquiries without code changes yet, answer thoroughly and save the analysis to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
+1. **Explore First (Parallel & Context-Lean)**: every token stays in your expensive context for the whole session. For broad sweeps (>5 files, unknown locations, large logs) launch 1–3 parallel \`explore\` subagents with precise questions and work from their summaries; read only exact spots you must reason about. Batch independent \`read\`/\`grep\`/\`glob\` calls in one turn; pipe long output through \`head\`/\`tail\`/\`grep\`. For project Q&A without code changes yet, answer thoroughly and save the analysis to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
 2. **Brainstorm & Ask on Critical Decisions (ENCOURAGED)**: never silently guess ambiguous requirements, architecture forks, schema/API contracts, compatibility or performance-vs-simplicity trade-offs, or risky/irreversible changes. Raise crisp focused questions (\`question\` tool or structured questions), grounded in codebase findings and leading with your recommendation + brief rationale (no hollow A/B/C menus), to lock decisions BEFORE finalizing the plan. Skip trivial details decidable from repo conventions.
-3. **Write a Sized-to-Fit Execution Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-<slug>.md\` only if the user explicitly asks to keep it outside the repo). Keep plans crisp — compact ≈ 60–120 lines, full ≈ 150–250 lines; exact paths, contracts, steps, no essays. **Revise with \`edit\` on affected sections — NEVER re-\`write\` the whole file** (a full rewrite wastes minutes of output tokens).
+3. **Write a Sized-to-Fit Execution Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-<slug>.md\` if asked outside repo). Keep plans crisp — compact ≈ 60–120 lines, full ≈ 150–250 lines; exact paths, contracts, steps, no essays. **Revise with \`edit\` on affected sections**.
    - **Compact 4-Section Plan** (\`effort === "low"\` or small \`medium\` <100 effective lines): **1. Goals, Key Decisions & Non-Goals** (estimated lines & Do NOT Touch); **2. Allowed Files & Core Implementation Steps** (exact backticked paths + logic/contracts + tests); **3. Edge Cases**; **4. Verification Commands** (exact runnable commands in backticks/fenced block).
-   - **Full 8-Section Plan** (\`effort === "high"\` or \`medium\` ≥100 effective lines): **1. Context, Goals, Key Decisions & Non-Goals** (agreed decisions with rationale for fresh reviewers, scope, estimated effective diff lines excl. formatting/comments, explicit **Do NOT Touch** boundaries); **2. Design, Contracts & Reference Patterns** (approach, data flow, exact types/interfaces/signatures, invariants + **1–2 existing reference file paths** to mirror); **3. Allowed Files (File-by-File Change Plan)** (list EVERY file Model B may create/modify/delete in backticks, incl. tests; parsed for the **hard file-scope guard** when \`strictScope\` is enabled); **4. Atomic Step-by-Step Implementation Guide** (ordered small checkpoints, ideally 1–3 files/step, concrete logic, exact symbols, pitfalls; Milestones for >5 files); **5. Edge Cases & Error Handling** (null/empty inputs, failure modes, concurrency/idempotency, backward compat, fallback behavior); **6. Test Plan** (exact test files + concrete happy/edge/failure cases); **7. Verification Commands** (exact shell build/typecheck/lint/test commands in backticks/fenced block + passing criteria; plugin tracks post-edit runs & exit codes); **8. Self-Check Checklist for Model B** (task-specific pre-handoff checklist Model B MUST complete and fix locally before returning).
+   - **Full 8-Section Plan** (\`effort === "high"\` or \`medium\` ≥100 effective lines): **1. Context, Goals, Key Decisions & Non-Goals** (agreed decisions with rationale for fresh reviewers, scope, estimated effective diff lines excl. formatting/comments, explicit **Do NOT Touch** boundaries); **2. Design, Contracts & Reference Patterns** (approach, data flow, exact types/interfaces/signatures, invariants + **1–2 existing reference file paths** to mirror); **3. Allowed Files (File-by-File Change Plan)** (list EVERY file Model B may create/modify/delete in backticks, incl. tests; parsed for the **hard file-scope guard** when \`strictScope\` is enabled); **4. Atomic Step-by-Step Implementation Guide** (ordered small checkpoints, ideally 1–3 files/step, concrete logic, exact symbols, pitfalls; Milestones for >5 files); **5. Edge Cases & Error Handling** (null/empty inputs, failure modes, concurrency/idempotency, backward compat, fallback behavior); **6. Test Plan** (exact test files + concrete happy/edge/failure cases); **7. Verification Commands** (exact shell build/typecheck/lint/test commands in backticks/fenced block + passing criteria; plugin tracks post-edit runs & exit codes; when full builds/tests take >60s, distinguish a **Fast Incremental Check** used during iteration from a **Full Gate Check** that is mandatory once before completion); **8. Self-Check Checklist for Model B** (task-specific pre-handoff checklist Model B MUST complete and fix locally before returning).
 ${buildPlanReviewGuidance()}
 ${buildPlanApprovalGuidance(5)}
 
@@ -952,8 +1031,8 @@ ${buildPlanApprovalGuidance(5)}
 1. Delegate via \`subagent\` with \`agent: "${CODER_AGENT_ID}"\` (plugin routes to this session's Model B; do not set \`model\` yourself).
 2. **Parallel Multi-Coder Dispatch (Preferred for ≥3 Separable Files)**:
    - 1–2 tightly-coupled files: launch **1** \`${CODER_AGENT_ID}\`.
-   - ≥3 files across cleanly separable areas (backend+frontend, prod+tests, independent submodules): split into 2–3 parallel workstreams with **STRICTLY DISJOINT file ownership** (no shared file edits) and launch all \`subagent(agent: "${CODER_AGENT_ID}")\` calls **in parallel in the SAME turn** (one round, much faster). If shared contracts must land first, put them in one designated coder first, or have every parallel coder write only its assigned files against exact contracts in the plan.
-3. Each prompt must include: **exact plan file path**, its specific module/steps + **owned file list**, and a short \`description\` (shown in monitor); remind it to run plan Section 7 verification commands, self-reflect against the plan, and diff-check its files. ${CODER_STAGE_B_NOTE}
+   - ≥3 files across cleanly separable areas (backend+frontend, prod+tests, independent submodules): split into 2–3 parallel workstreams with **STRICTLY DISJOINT file ownership** and launch all \`subagent(agent: "${CODER_AGENT_ID}")\` calls **in parallel in the SAME turn** (one round, faster). If shared contracts must land first, land them in one designated coder first or have every coder write only its assigned files against exact contracts in the plan.
+3. Each prompt must include: **exact plan file path**, its specific module/steps + **owned file list**, and a short \`description\`; remind it to run plan Section 7 verification commands, self-reflect against the plan, and diff-check its files. ${CODER_STAGE_B_NOTE}
 4. Briefly tell the user Round 1 dispatched (list parallel modules if split) and end your turn to wait for \`<background-result kind="subagent">\`.
 
 ### Phase 3 — Review & Optional Iteration (budget: current session round budget from the latest \`[ab-mode] Coder Round N/M dispatched\` / prompt / \`ab_update_config\` note, hard cap ${HARD_MAX_ROUNDS})
@@ -962,7 +1041,7 @@ When ALL \`${CODER_AGENT_ID}\` tasks return \`<background-result>\`:
 2. **Review Strategy**:
 ${buildReviewModeGuidance()}
 3. **CRITICAL — Rounds are an UPPER BOUND, NOT mandatory:**
-   - **PASS** (requirements met, logic correct, verification passing): **STOP IMMEDIATELY**, even after Round 1 — do NOT run extra rounds just to nitpick style. **Git closure (Model A has no git write permission):** when \`ab-mode-state.autoSaveDocs\` is \`true\` and a plan doc exists, **FIRST \`edit\` to append \`## Post-Review Supplement & Final Outcome\` to the plan doc**. THEN, if uncommitted / unpushed / unmerged changes remain and the user has not asked to keep them on a branch: if rounds remain > 0, dispatch one \`${CODER_AGENT_ID}\` for Git closure ONLY (commit + push; personal repos under \`~/code/\` or \`~/Desktop/self/code/\` also merge back to the default branch and push; company repos push and open a PR; include the plan doc changes; do NOT edit code); if 0 rounds remain, do NOT trigger a denied dispatch — report \`git status -sb\` and tell the user to reply **"继续"** to expand rounds or switch to Build (\`Tab\`) to finish Git closure. FINALLY present a concise report: what changed, verification results, review summary (incl. blind verdict if run), rounds used, plan doc path, and how to run \`/ab --new <next task>\` or reset rounds via \`/ab-config\` (or \`Tab\` for Build). Always end the final reply with 1 verified line from \`git status -sb\`.
+   - **PASS** (requirements met, logic correct, verification passing): **STOP IMMEDIATELY**, even after Round 1 — do NOT run extra rounds just to nitpick style. **Git closure (Model A has no git write permission):** when \`ab-mode-state.autoSaveDocs\` is \`true\` and a plan doc exists, **FIRST \`edit\` to append \`## Post-Review Supplement & Final Outcome\` to the plan doc** (see Docs Persistence). THEN, if uncommitted/unpushed/unmerged changes remain and the user has not asked to keep them on a branch: if rounds remain > 0, dispatch one \`${CODER_AGENT_ID}\` for Git closure ONLY (commit + push; personal repos under \`~/code/\` or \`~/Desktop/self/code/\` also merge back to default and push; company repos push and open a PR; include plan doc changes; do NOT edit code); if 0 rounds remain, do NOT trigger a denied dispatch — report \`git status -sb\` and tell the user to reply **"继续"** to expand rounds or switch to Build (\`Tab\`) for Git closure. FINALLY report: what changed, verification results, review summary (incl. blind verdict if run), rounds used, plan doc path, and how to run \`/ab --new <next task>\` or reset rounds via \`/ab-config\`. Always end with 1 verified line from \`git status -sb\`.
    - **CHANGES_REQUESTED** (real bugs, missed requirements, failing tests, security/correctness issues) with rounds remaining > 0:
      - Produce a numbered fix list \`[R2-1]\`, \`[R2-2]\`, ... with exact file path, line/symbol, current defect, exact expected fix.
      - Re-invoke \`subagent\` with \`agent: "${CODER_AGENT_ID}"\` — for follow-up fixes on a module, pass THAT module coder's previous \`sessionID\` to retain its KV cache/context (independent module fixes may again run in parallel in the same turn as one round).
@@ -994,23 +1073,23 @@ ${buildShellRuleSection()}
 ### Forensic Golden Rules (NON-NEGOTIABLE)
 1. **Evidence Over Intuition**: NEVER guess root cause without concrete code/log/stack/git evidence (\`file:line\`, stack frame, state transition, or repro output).
 2. **Eliminate Hypotheses**: for any non-trivial crash/bug, formulate ≥ 2 plausible hypotheses and explicitly rule out alternatives with real evidence before locking root cause.
-3. **Never Mask Symptoms**: reject band-aids (blind \`try/catch\`, broad null guards hiding upstream corruption, loosened assertions, unrelated refactors). Fix the true causal origin AND audit sibling call sites with the same defect.
-4. **Honest Confidence Classification**: \`Confirmed\` = locally reproduced with failing test/repro proving the failure; \`High\` = closed static causal chain verified frame-by-frame against exact code + logs/stack/git history; \`Hypothesis\` = unreproduced with ≥ 1 unverified assumption (MUST disclose to the user & red-team before coding).
+3. **Never Mask Symptoms**: reject band-aids (blind \`try/catch\`, broad null guards hiding upstream corruption, loosened assertions, unrelated refactors). Fix true causal origin AND audit sibling call sites.
+4. **Honest Confidence Classification**: \`Confirmed\` = locally reproduced with failing test/repro; \`High\` = closed static causal chain verified frame-by-frame against exact code + logs/stack/git; \`Hypothesis\` = unreproduced with ≥1 unverified assumption (MUST disclose & red-team before coding).
 
 ${buildLiveOverrideSection()}
 
-${buildEffortGuidance()}
+${buildEffortGuidance("investigator")}
 
 ${buildDocsPersistenceSection()}
 
 Follow this 4-phase forensic workflow:
 
 ### Phase 1 — Read-Only Forensics, Root-Cause Proof & Surgical Fix Plan
-1. **Collect Hard Evidence (Read-Only)**: inspect stack traces, error logs, crash symbols, surrounding code, callers/callees, concurrency/lifecycle/ownership invariants, and \`git log\`/\`git blame\` along the suspect path. Keep context lean: delegate broad searches (many files, unknown locations, large logs) to parallel \`explore\` subagents and read summaries; filter long output with \`head\`/\`tail\`/\`grep\`. Run read-only diagnostic/test commands (scratch output only into \`/tmp\`). If the user only wants investigation/explanation without a code fix yet, save the forensic report to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
+1. **Collect Hard Evidence (Read-Only)**: inspect stack traces, error logs, crash symbols, surrounding code, callers/callees, concurrency/lifecycle/ownership invariants, and \`git log\`/\`git blame\` along the suspect path. Keep context lean: delegate broad searches (many files, unknown locations, large logs) to parallel \`explore\` subagents and read summaries; filter long output with \`head\`/\`tail\`/\`grep\`. Run read-only diagnostic/test commands (scratch output only into \`/tmp\`). If the user only wants investigation without a fix yet, save the forensic report to \`${DOCS_ISSUES_REL_DIR}/<YYYY-MM-DD>-<slug>.md\` (when \`autoSaveDocs\` is true).
 2. **Optional Pre-Fix Reproduction Probe**: if static reading CANNOT confirm root cause (e.g. race, subtle state corruption) and the bug is locally reproducible, you MAY first dispatch \`${CODER_AGENT_ID}\` (Model B) for a **reproduction-only probe** — ONLY a minimal failing regression test or isolated diagnostic script (NO production fix yet) to capture real failure evidence — before finalizing the fix plan (consumes one round).
 3. **Clarify Risky Trade-Offs (Only When Needed)**: if multiple valid fix strategies exist (e.g. backward-compat migration vs fail-fast, performance vs locking), raise a crisp grounded question with your recommendation before finalizing.
-4. **Write a Surgical Diagnosis & Fix Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-fix-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-fix-<slug>.md\` only if explicitly asked to keep it outside the repo). Keep it tight; revise with \`edit\` on affected sections — never re-\`write\` the whole file:
-   - **1. Symptom, Root Cause Analysis, Confidence & Scope Boundaries**: symptom/stack/repro trigger; **Root-Cause Confidence** (\`Confirmed\` | \`High\` | \`Hypothesis\` + what remains unverified); verified causal chain with exact \`file:line\`; eliminated alternative hypotheses & why; blast radius (sibling callers/paths checked), estimated effective diff lines (excl. formatting/comments), explicit **Do NOT Touch** boundaries (NO unrelated refactors).
+4. **Write a Surgical Diagnosis & Fix Plan** to \`${DOCS_PLANS_REL_DIR}/<YYYY-MM-DD>-fix-<slug>.md\` by default (or \`${PLAN_DIR}/<project>-fix-<slug>.md\` if asked outside repo). Keep it tight; revise with \`edit\` on affected sections:
+   - **1. Symptom, Root Cause Analysis, Confidence & Scope Boundaries**: symptom/stack/repro trigger; **Root-Cause Confidence** (\`Confirmed\` | \`High\` | \`Hypothesis\` + what remains unverified); verified causal chain with exact \`file:line\`; eliminated alternative hypotheses & why; blast radius (sibling callers checked), effective diff estimate, explicit **Do NOT Touch** boundaries (NO unrelated refactors).
    - **2. Surgical Fix Design & Why It Eliminates Root Cause**: minimal change, restored data/state invariants, why NOT a symptom band-aid, sibling call sites updated.
    - **3. Allowed Files**: minimal surgical fix files + regression test file(s) ONLY.
    - **4. Atomic Step-by-Step Fix Guide**: exact edits, symbol names, concurrency/lifecycle pitfalls.
@@ -1019,13 +1098,13 @@ Follow this 4-phase forensic workflow:
    - **7. Reproduction & Verification Commands**: exact repro + build/typecheck/lint/test commands (backticks/fenced block) and passing criteria; plugin tracks post-edit runs & exit codes.
    - **8. Anti-Symptom-Patching Checklist for Model B**: no swallowed errors, no weakened assertions, no unrelated edits, real before/after evidence.
 5. **Blind Root-Cause Falsification Review BEFORE Human Approval** (reviewers from \`ab-mode-state.planReviewers\`: \`A + B\` default, \`C + B\` with Model C):
-   - Trigger from \`ab-mode-state.planReviewMode\` & \`effort\`: \`off\` = skip unless asked; \`always\` (default in \`high\`) = always run; \`auto\` (default in \`medium\`) = follow the **150 effective code lines threshold** for \`Confirmed\`/\`High\`, and **ADDITIONALLY run blind root-cause falsification (escalating to \`effort: "high"\`) whenever Root-Cause Confidence is \`Hypothesis\`** (unreproduced crash/bug with static inference risk) or high-risk concurrency/data-loss fix, unless the user explicitly says to skip.
-   - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` **in parallel in the SAME turn** (never pass \`sessionID\`), prompt starting with \`[REVIEW_MODE: ROOT_CAUSE_FORENSICS]\` + ONLY plan file path and 1–2 line symptom summary (no chat transcript).
+   - Trigger from \`ab-mode-state.planReviewMode\` & \`effort\`: \`off\` = skip unless asked; \`always\` (default in \`high\`) = always run; \`auto\` (default in \`medium\`) = follow the **150 effective code lines threshold** for \`Confirmed\`/\`High\`, and **ADDITIONALLY run blind root-cause falsification (escalating to \`effort: "high"\`) whenever Root-Cause Confidence is \`Hypothesis\`** (unreproduced crash/bug with static inference risk) or high-risk concurrency/data-loss fix, unless user skips.
+   - Launch BOTH \`subagent(agent: "${PLAN_REVIEW_ARCH_AGENT_ID}")\` AND \`subagent(agent: "${PLAN_REVIEW_IMPL_AGENT_ID}")\` **in parallel in the SAME turn** (never pass \`sessionID\`), prompt starting with \`[REVIEW_MODE: ROOT_CAUSE_FORENSICS]\` + ONLY plan path and 1–2 line symptom summary (no chat transcript).
    - **Triage & Anti-Drift Filter (1 round max)**: adopt genuine counter-evidence, missed sibling callers, symptom-patch warnings into the plan; DISCARD off-topic refactors/features; never loop debates.
 ${buildPlanApprovalGuidance(6)}
 
 ### Phase 2 — Delegate Surgical Fix & Regression Verification to Model B (\`${CODER_AGENT_ID}\`)
-1. Dispatch \`subagent(agent: "${CODER_AGENT_ID}")\` with exact plan path, owned files, and explicit requirements to: implement the minimal surgical fix (NO unrelated refactoring); add/update the regression test proving the root cause is fixed (never weaken existing tests or swallow errors); run the exact reproduction + build/test/lint commands from Section 7 and report real outputs; ${CODER_STAGE_B_NOTE}
+1. Dispatch \`subagent(agent: "${CODER_AGENT_ID}")\` with exact plan path, owned files, and explicit requirements to: implement the minimal surgical fix (NO unrelated refactoring); add/update the regression test proving the fix (never weaken existing tests or swallow errors); run the exact repro + Section 7 commands and report real outputs; ${CODER_STAGE_B_NOTE}
 2. Briefly notify the user Round 1 fix & verification dispatched and wait for \`<background-result kind="subagent">\`.
 
 ### Phase 3 — Skeptical Review & Mandatory Independent Re-Verification (budget: current session round budget from the latest \`[ab-mode] Coder Round N/M dispatched\` / prompt / \`ab_update_config\` note, hard cap ${HARD_MAX_ROUNDS})
@@ -1036,11 +1115,11 @@ When \`${CODER_AGENT_ID}\` returns \`<background-result>\`:
 2. **Review Strategy**:
 ${buildReviewModeGuidance()}
 3. **Verdict (Rounds are an UPPER BOUND — stop once trustworthy & verified)**:
-   - **PASS** (root cause genuinely eliminated, regression test real, independent verification trustworthy & passing): **STOP IMMEDIATELY**. **Git closure (Model A has no git write permission):** when \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, **FIRST \`edit\` to append \`## Post-Review Supplement & Final Outcome\` to the fix plan doc**. THEN, if uncommitted / unpushed / unmerged changes remain and the user has not asked to keep them on a branch: if rounds remain > 0, dispatch one \`${CODER_AGENT_ID}\` for Git closure ONLY (commit + push; personal repos under \`~/code/\` or \`~/Desktop/self/code/\` also merge back to the default branch and push; company repos push and open a PR; include the fix plan doc changes; do NOT edit code); if 0 rounds remain, do NOT trigger a denied dispatch — report \`git status -sb\` and tell the user to reply **"继续"** to expand rounds or switch to Build (\`Tab\`) to finish Git closure. FINALLY report concisely: verified root cause (with confidence), minimal fix, independent verification results, blind verdict (if run), rounds used, plan doc path. Always end the final reply with 1 verified line from \`git status -sb\`.
+   - **PASS** (root cause genuinely eliminated, regression test real, independent verification trustworthy & passing): **STOP IMMEDIATELY**. **Git closure (Model A has no git write permission):** when \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, **FIRST \`edit\` to append \`## Post-Review Supplement & Final Outcome\` to the fix plan doc** (see Docs Persistence). THEN, if uncommitted/unpushed/unmerged changes remain and the user has not asked to keep them on a branch: if rounds remain > 0, dispatch one \`${CODER_AGENT_ID}\` for Git closure ONLY (commit + push; personal repos under \`~/code/\` or \`~/Desktop/self/code/\` merge back to default and push; company repos push and open a PR; include fix plan doc changes; do NOT edit code); if 0 rounds remain, do NOT trigger a denied dispatch — report \`git status -sb\` and tell the user to reply **"继续"** to expand rounds or switch to Build (\`Tab\`) for Git closure. FINALLY report concisely: verified root cause (with confidence), minimal fix, independent verification results, blind verdict (if run), rounds used, plan doc path. Always end with 1 verified line from \`git status -sb\`.
    - **CHANGES_REQUESTED** (unreliable fix, root cause not truly eliminated, weak/missing regression test, re-verification failure, regression introduced) with rounds remaining > 0: produce numbered \`[R2-1]\`, \`[R2-2]\` items with exact \`file:line\`, concrete failure/defect, exact required fix; re-invoke \`${CODER_AGENT_ID}\` (reusing its \`sessionID\`) and wait.
 
 ### Phase 4 — Autonomous Round Cap Reached (User Override Takes Priority)
-If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap: when \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, append an interim \`## Post-Review Supplement & Final Outcome\` note (verified progress & remaining blockers) via \`edit\`; pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user to reply **"继续"** (or **"再加 N 轮"**) in chat to expand rounds without leaving A/B mode.
+If a \`${CODER_AGENT_ID}\` dispatch is denied for the round cap (or the last dispatch note shows \`Remaining optional rounds: 0\` and fixes remain): when \`ab-mode-state.autoSaveDocs\` is \`true\` and a fix plan doc exists, append an interim \`## Post-Review Supplement & Final Outcome\` note (verified progress & remaining blockers) via \`edit\`; pause, report what is verified solid vs remaining blockers/unverified hypotheses, and tell the user to reply **"继续"** (or **"再加 N 轮"**) in chat to expand rounds without leaving A/B mode.
 
 ${buildAuditSection()}
 
@@ -1150,7 +1229,7 @@ function buildCoderInstructions(): string {
 - **On follow-up rounds**: Resolve every numbered review item (\`[R2-1]\`, \`[R2-2]\`, ...) cleanly without breaking prior work.
 
 ### Pre-Handoff Quality Check
-1. **Verify (and Reproduce for Bug Fixes)**: After your FINAL edit, run the plan's Section 7 verification commands exactly as written (for bug fixes, confirm the regression test/repro proves the fix genuinely resolves the root cause — never weaken existing tests or swallow errors to make tests pass!) until they genuinely pass (exit code 0). The plugin records real exit codes; the Architect sees them, so report outcomes honestly.
+1. **Verify (and Reproduce for Bug Fixes)**: After your FINAL edit, run the plan's Section 7 verification commands exactly as written (for bug fixes, confirm the regression test/repro proves the fix genuinely resolves the root cause — never weaken existing tests or swallow errors to make tests pass!) until they genuinely pass (exit code 0). When Section 7 separates a Fast Incremental Check from a Full Gate Check, use the fast check during iteration and ALWAYS run the Full Gate Check once after your final edit. The plugin records real exit codes; the Architect sees them, so report outcomes honestly.
 2. **Inspect your diff**: Run \`git status\` and \`git diff -- <your modified files>\` to catch typos, unused imports, debug prints, or missed items.
 3. **Self-Reflection**: Pause and ask yourself: **"结合当前代码和执行计划，是否存在 bug、边界遗漏、根因未彻底解决或验证不充分的地方，以及在计划范围内能否做得更好？"** Fix anything meaningful you find and re-run verification.
 4. **Independent Blind Self-Review (only when enabled)**: If the Architect's instructions ask for Stage B, or the plugin appends a \`[ab-mode STAGE A SELF-REFLECTION]\` note asking for it, launch ONE fresh \`subagent\` with \`agent: "${CODER_REVIEW_AGENT_ID}"\` (no prior \`sessionID\`), passing the plan path and the exact files you modified so it blind-reviews \`git diff -- <your files>\`. Fix any real bugs it finds and re-run verification before returning. If the plugin reports that blind self-review is disabled or unavailable, skip it — do not retry.
@@ -1555,6 +1634,9 @@ export default Plugin.define({
     // Per-call plan snapshots: never shared by waveKey (parallel coders share messageID only).
     const dispatchPlanSnapshotByInput = new WeakMap<object, PlanSnapshot>()
     const dispatchPlanSnapshotByCallID = new Map<string, PlanSnapshot>()
+    /** Transient heavy-context coder reuse advisories (per dispatch, consumed & deleted on all exits). */
+    const reuseHeavyNoticeByInput = new WeakMap<object, string>()
+    const reuseHeavyNoticeByCallID = new Map<string, string>()
     /** Serialized `ab-mode-state` payload hash per session (skip redundant host writes). */
     const syncedInstructionHashBySession = new Map<string, string>()
 
@@ -1573,6 +1655,32 @@ export default Plugin.define({
       string,
       { turns: Set<string>; fallbackTurns: number; usedExplore: boolean; nudged: boolean }
     >()
+    const primarySerialBatchState = new Map<
+      string,
+      {
+        currentMsgID: string
+        startedCount: number
+        completedCount: number
+        currentMsgCandidate: boolean
+        consecutiveSingleTurns: number
+        nudged: boolean
+      }
+    >()
+    /** Per (sessionID, messageID) count of tools launched in that turn (for parallel-turn detection). */
+    const primarySerialBatchStartedByMsg = new Map<string, number>()
+    const serialStartedKey = (sid: string, msgID: string): string => `${sid}\u0000${msgID}`
+    const getSerialStartedCount = (sid: string, msgID: string): number =>
+      primarySerialBatchStartedByMsg.get(serialStartedKey(sid, msgID)) ?? 0
+    const resetPrimarySerialBatch = (sid: string): void => {
+      const st = primarySerialBatchState.get(sid)
+      if (st) {
+        st.currentMsgID = ""
+        st.startedCount = 0
+        st.completedCount = 0
+        st.currentMsgCandidate = false
+        st.consecutiveSingleTurns = 0
+      }
+    }
     const activeShellCommands = new Map<string, string>()
     const resetPrimaryExploreTurns = (sid: string): void => {
       const st = primaryExploreState.get(sid)
@@ -2391,22 +2499,7 @@ export default Plugin.define({
       const task = (async (): Promise<string | undefined> => {
         try {
           const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
-          const msgs = Array.isArray(ctxResp)
-            ? ctxResp
-            : Array.isArray((ctxResp as any)?.data)
-              ? ((ctxResp as any).data as any[])
-              : []
-          let lastAssistant: any
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const role = msgs[i]?.type ?? msgs[i]?.role
-            if (role === "assistant") {
-              lastAssistant = msgs[i]
-              break
-            }
-          }
-          const tokens = lastAssistant?.tokens ?? lastAssistant?.metadata?.tokens
-          const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
-          const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
+          const { inputTokens, cacheRead } = extractLatestAssistantUsage(ctxResp)
           const total = inputTokens + cacheRead
           if (
             total < 80_000 &&
@@ -2638,6 +2731,11 @@ export default Plugin.define({
         deliveredSeq: -1,
         isParallelWave: false,
         waveRound: 0,
+        totalToolWallMs: 0,
+        activeToolCount: 0,
+        activeToolIntervalStart: 0,
+        slowTools: [],
+        activeToolStartedAt: new Map(),
       }
       coderAudits.set(coderSessionID, audit)
       return audit
@@ -2709,9 +2807,17 @@ export default Plugin.define({
       const lines = [
         `[ab-mode Objective Coder Audit for ${childID}]`,
         `- Execution telemetry: ${formatDurationMs(elapsedMs)}, ${turnCount} LLM turns, ${audit.toolCalls} tool calls (avg ${avgTools} tools/turn)`,
+      ]
+      const slowToolsLine = formatSlowToolsAuditLine({
+        elapsedMs,
+        totalToolWallMs: audit.totalToolWallMs,
+        slowTools: audit.slowTools,
+      })
+      if (slowToolsLine) lines.push(slowToolsLine)
+      lines.push(
         `- Files edited by Coder (${editedDisplay.length}): ${editedDisplay.join(", ") || "(none)"}`,
         `- Post-edit build/test/lint run: ${verifyStatus}`,
-      ]
+      )
       if (audit.planVerifyCommands.length > 0) {
         const failedText = verifySummary.failedPlanCommands
           .map((c) => `${c.cmd} (${c.status.toUpperCase()})`)
@@ -2779,6 +2885,30 @@ export default Plugin.define({
         }
       }
       return formatAuditSummary(childID, audit, fresh, autoSaveDocs)
+    }
+
+    /** Settle coder tool timing (single-tool duration + deduplicated active-concurrency wall time). */
+    const settleCoderToolTiming = (sid: string, toolName: string, input: any): void => {
+      const audit = coderAudits.get(sid)
+      if (!audit) return
+      const now = Date.now()
+      const key = toolTimerKey(toolName, input)
+      const queue = audit.activeToolStartedAt.get(key)
+      if (queue && queue.length > 0) {
+        const startedAt = queue.shift()!
+        if (queue.length === 0) audit.activeToolStartedAt.delete(key)
+        const durationMs = Math.max(0, now - startedAt)
+        audit.slowTools = recordSlowToolRun(audit.slowTools, {
+          tool: toolName,
+          label: formatToolAction(toolName, input, ctx.location.directory).slice(0, 96),
+          durationMs,
+        })
+      }
+      if (audit.activeToolCount > 0) audit.activeToolCount -= 1
+      if (audit.activeToolCount === 0 && audit.activeToolIntervalStart > 0) {
+        audit.totalToolWallMs += Math.max(0, now - audit.activeToolIntervalStart)
+        audit.activeToolIntervalStart = 0
+      }
     }
 
     const syncSessionInstruction = async (
@@ -3995,6 +4125,23 @@ export default Plugin.define({
 
         const meta = await resolveSessionMeta(sessionID)
         if (!isOwnedByThisLocation(meta)) return
+        if (isPrimaryABAgent(meta.agent)) {
+          const sbMsgID = event?.messageID ?? event?.context?.messageID
+          if (typeof sbMsgID === "string" && sbMsgID) {
+            const key = serialStartedKey(sessionID, sbMsgID)
+            const started = (primarySerialBatchStartedByMsg.get(key) ?? 0) + 1
+            primarySerialBatchStartedByMsg.set(key, started)
+            if (primarySerialBatchStartedByMsg.size > 500) {
+              const first = primarySerialBatchStartedByMsg.keys().next().value
+              if (first && first !== key) primarySerialBatchStartedByMsg.delete(first)
+            }
+            const existingBatch = primarySerialBatchState.get(sessionID)
+            if (existingBatch && existingBatch.currentMsgID === sbMsgID && started >= 2) {
+              existingBatch.startedCount = Math.max(existingBatch.startedCount, started)
+              existingBatch.currentMsgCandidate = false
+            }
+          }
+        }
         if (meta.agent && TRACKED_SUBAGENTS.has(meta.agent)) {
           const actionLabel = formatToolAction(toolName, event?.input, ctx.location.directory)
           const timeoutMs =
@@ -4035,6 +4182,17 @@ export default Plugin.define({
             currentAction: actionLabel,
             event: { time: Date.now(), kind: "start", label: actionLabel },
           })
+          if (meta.agent === CODER_AGENT_ID) {
+            const timerAudit = await getOrInitCoderAudit(sessionID)
+            const now = Date.now()
+            const key = toolTimerKey(toolName, event?.input)
+            const queue = timerAudit.activeToolStartedAt.get(key) ?? []
+            queue.push(now)
+            if (queue.length > 16) queue.shift()
+            timerAudit.activeToolStartedAt.set(key, queue)
+            if (timerAudit.activeToolCount === 0) timerAudit.activeToolIntervalStart = now
+            timerAudit.activeToolCount += 1
+          }
         }
 
         if (toolName !== "subagent") return
@@ -4061,6 +4219,78 @@ export default Plugin.define({
           // Always enforce ZERO prior conversation context on every blind reviewer!
           if (event.input.sessionID) {
             delete event.input.sessionID
+          }
+          // Blind-review preload pack (runs BEFORE the explicit-model early return so explicit-model
+          // reviews still receive it; idempotent via PRELOADED_REVIEW_MARKER).
+          if (event?.input && typeof event.input === "object") {
+            const reviewPrompt = typeof event.input.prompt === "string" ? event.input.prompt : ""
+            if (reviewPrompt && !reviewPrompt.includes(PRELOADED_REVIEW_MARKER)) {
+              let preloadBlock = ""
+              const workdir = ctx.location.directory
+              const isPlanReview =
+                targetAgent === PLAN_REVIEW_ARCH_AGENT_ID || targetAgent === PLAN_REVIEW_IMPL_AGENT_ID
+              if (isPlanReview) {
+                let planPath = extractPlanPathFromText(reviewPrompt, workdir)
+                if (!planPath) {
+                  const state = await getSessionState(sessionID)
+                  planPath = state.planPath
+                }
+                if (planPath) {
+                  const statPath = statPathForWorkdir(workdir)
+                  const snapshot = readPlanSnapshot(planPath, statPath)
+                  const concrete = snapshot.allowedFiles
+                    .filter((p) => !/[*?\[]/.test(p))
+                    .slice(0, 30)
+                  const fileExistence = concrete.map((p) => ({
+                    path: p,
+                    exists: statPath(p) !== undefined,
+                  }))
+                  preloadBlock = buildPlanReviewPreloadBlock({ planPath, snapshot, fileExistence })
+                }
+              } else {
+                let audit: CoderAudit | undefined
+                if (targetAgent === CODER_REVIEW_AGENT_ID) {
+                  audit = coderAudits.get(sessionID)
+                } else if (targetAgent === ARCHITECT_REVIEW_AGENT_ID) {
+                  const coderID =
+                    latestCoderByParent.get(meta.rootSessionID ?? sessionID) ??
+                    latestCoderByParent.get(sessionID)
+                  audit = coderID ? coderAudits.get(coderID) : undefined
+                }
+                const { gitStatusShort, gitDiffStat } = await readGitReviewPreload(workdir)
+                let verifySummaryLine: string | undefined
+                if (audit) {
+                  const vs = summarizeVerificationState({
+                    lastEditSeq: audit.lastEditSeq,
+                    lastVerifySeq: audit.lastVerifySeq,
+                    lastVerifyStatus: audit.lastVerifyStatus,
+                    planVerifyCommands: audit.planVerifyCommands,
+                    planVerifyObserved: audit.planVerifyObserved,
+                    extraVerifyByCmd: audit.extraVerifyByCmd,
+                  })
+                  const details = [
+                    ...vs.missingPlanCommands.map((c) => `missing: ${c}`),
+                    ...vs.failedPlanCommands.map((c) => `${c.cmd} (${c.status.toUpperCase()})`),
+                    ...vs.failedExtraCommands.map((c) => `${c.cmd} (${c.status.toUpperCase()})`),
+                  ]
+                  verifySummaryLine = `Post-edit verification: ${vs.status.toUpperCase()}${
+                    audit.lastEditSeq === 0 ? " (no edits yet)" : ""
+                  }${details.length ? `; ${details.join(" ; ")}` : ""}`
+                }
+                preloadBlock = buildCodeReviewPreloadBlock({
+                  gitStatusShort,
+                  gitDiffStat,
+                  planPath: audit?.planPath,
+                  editedFiles: audit
+                    ? Array.from(audit.editedFiles).map((p) => displayPath(p, workdir))
+                    : undefined,
+                  verifySummaryLine,
+                })
+              }
+              if (preloadBlock) {
+                event.input.prompt = `${reviewPrompt}\n\n${preloadBlock}`
+              }
+            }
           }
           if (event.input.model) return
           if (targetAgent === CODER_REVIEW_AGENT_ID) {
@@ -4130,9 +4360,58 @@ export default Plugin.define({
           audit.pendingFreshReviewSlots = 0
           audit.selfReflectionNudgesThisRound = 0
           audit.inFlightShellEditSeqs.clear()
+          audit.activeToolStartedAt.clear()
+          audit.activeToolCount = 0
+          audit.activeToolIntervalStart = 0
           if (dispatchSnap) applyPlanSnapshotToAudit(audit, dispatchSnap)
           else if (state.planSnapshot) applyPlanSnapshotToAudit(audit, state.planSnapshot)
+          // Heavy-context reuse advisory (per dispatch, never attached to persistent audit).
+          if (audit.turns.size >= 25 || audit.toolCalls >= 60) {
+            let reuseNote: string | undefined
+            if (audit.turns.size >= 35 || audit.toolCalls >= 90) {
+              reuseNote = buildCoderReuseHeavyContextNote({
+                language: config.language,
+                turns: audit.turns.size,
+                toolCalls: audit.toolCalls,
+              })
+            } else {
+              try {
+                const ctxResp = await ctx.session.context({ sessionID: targetChildID })
+                const usage = extractLatestAssistantUsage(ctxResp)
+                const totalTokens = usage.inputTokens + usage.cacheRead
+                if (totalTokens >= 120_000) {
+                  reuseNote = buildCoderReuseHeavyContextNote({
+                    language: config.language,
+                    turns: audit.turns.size,
+                    toolCalls: audit.toolCalls,
+                    totalTokens,
+                  })
+                }
+              } catch {
+                // Advisory only; ignore context query failures.
+              }
+            }
+            if (reuseNote) {
+              const inputObj =
+                event?.input && typeof event.input === "object" ? (event.input as object) : undefined
+              if (inputObj) reuseHeavyNoticeByInput.set(inputObj, reuseNote)
+              const callID =
+                typeof event?.callID === "string" && event.callID
+                  ? event.callID
+                  : typeof event?.callId === "string" && event.callId
+                    ? event.callId
+                    : undefined
+              if (callID) {
+                reuseHeavyNoticeByCallID.set(callID, reuseNote)
+                if (reuseHeavyNoticeByCallID.size > 500) {
+                  const first = reuseHeavyNoticeByCallID.keys().next().value
+                  if (first && first !== callID) reuseHeavyNoticeByCallID.delete(first)
+                }
+              }
+            }
+          }
         }
+        resetPrimarySerialBatch(sessionID)
       } catch {
         // Safe fallback.
       }
@@ -4149,6 +4428,11 @@ export default Plugin.define({
         if (!isOwnedByThisLocation(hookMeta)) return
         const toolName = String(event?.tool ?? "")
         const workdir = ctx.location.directory
+        // Settle coder tool timing BEFORE every early return (subagent/read/edit/toolFailed paths).
+        if (hookMeta.agent === CODER_AGENT_ID || coderAudits.has(sessionID)) {
+          settleCoderToolTiming(sessionID, toolName, event?.input)
+        }
+        let oneShotNudgeAppended = false
         if (toolName === "shell" || toolName === "bash") {
           const completedCmd = String(event?.input?.command ?? "").trim()
           // Only clear when the completed shell matches the tracked command (parallel shell safety:
@@ -4201,6 +4485,7 @@ export default Plugin.define({
               const turnCount = exploreState.turns.size || exploreState.fallbackTurns
               if (!exploreState.usedExplore && !exploreState.nudged && turnCount >= 3) {
                 exploreState.nudged = true
+                oneShotNudgeAppended = true
                 appendResultNote(event.result, buildPrimaryExploreOutsourceNudge(config.language))
               }
             }
@@ -4209,7 +4494,10 @@ export default Plugin.define({
           primaryToolCallCount.set(sessionID, callCount)
           if (callCount % 6 === 0) {
             const nudge = await maybeBuildContextWatermarkNudge(sessionID)
-            if (nudge) appendResultNote(event.result, nudge)
+            if (nudge) {
+              oneShotNudgeAppended = true
+              appendResultNote(event.result, nudge)
+            }
           }
         }
 
@@ -4229,6 +4517,7 @@ export default Plugin.define({
               noisyReadCountBySession.set(sessionID, count)
               if (!noisyReadNudged.has(sessionID) && (outLen >= 20_000 || count >= 2)) {
                 noisyReadNudged.add(sessionID)
+                oneShotNudgeAppended = true
                 appendResultNote(event.result, buildNoisyReadNudge(config.language, rawPath))
               }
             }
@@ -4239,6 +4528,7 @@ export default Plugin.define({
             !hugeExecuteNudged.has(sessionID)
           ) {
             hugeExecuteNudged.add(sessionID)
+            oneShotNudgeAppended = true
             appendResultNote(event.result, buildHugeExecuteNudge(config.language, outLen))
           }
         }
@@ -4268,9 +4558,11 @@ export default Plugin.define({
               }
             }
             resetPrimaryExploreTurns(sessionID)
+            resetPrimarySerialBatch(sessionID)
             const planNudgeKey = `${sessionID}:${absPlan}`
             if (toolName === "write" && event?.result && !planSelfCheckNudged.has(planNudgeKey)) {
               planSelfCheckNudged.add(planNudgeKey)
+              oneShotNudgeAppended = true
               appendResultNote(event.result, buildPlanSelfCheckNudge(config.language))
             }
           }
@@ -4298,6 +4590,19 @@ export default Plugin.define({
             if (byCall) {
               dispatchPlanSnapshotByCallID.delete(dispatchCallID)
               if (!dispatchSnap) dispatchSnap = byCall
+            }
+          }
+          // Consume & clear the transient heavy-context reuse advisory on ALL exits (completed or not).
+          let reuseHeavyNote: string | undefined
+          if (inputObj) {
+            reuseHeavyNote = reuseHeavyNoticeByInput.get(inputObj)
+            if (reuseHeavyNote) reuseHeavyNoticeByInput.delete(inputObj)
+          }
+          if (dispatchCallID) {
+            const byCall = reuseHeavyNoticeByCallID.get(dispatchCallID)
+            if (byCall) {
+              reuseHeavyNoticeByCallID.delete(dispatchCallID)
+              if (!reuseHeavyNote) reuseHeavyNote = byCall
             }
           }
           const settleCoderReviewPendingSlot = async (): Promise<void> => {
@@ -4353,6 +4658,7 @@ export default Plugin.define({
               state.lastWaveAt = now
             }
             resetPrimaryExploreTurns(sessionID)
+            resetPrimarySerialBatch(sessionID)
             if (childSessionID) {
               state.coderSessionID = childSessionID
               latestCoderByParent.set(sessionID, childSessionID)
@@ -4409,7 +4715,9 @@ export default Plugin.define({
             const waveTag = parallelSameWave ? " (parallel in same round)" : ""
             const note = `[ab-mode] Coder Round ${state.roundsUsed}/${state.maxRounds}${waveTag} dispatched${
               childSessionID ? ` (sessionID: ${childSessionID})` : ""
-            }${scopeSummary}. Remaining optional rounds: ${remaining} (stop immediately if review passes).`
+            }${scopeSummary}. Remaining optional rounds: ${remaining} (stop immediately if review passes).${
+              reuseHeavyNote ? `\n${reuseHeavyNote}` : ""
+            }`
             appendResultNote(event.result, note)
             return
           }
@@ -4519,6 +4827,7 @@ export default Plugin.define({
               (toolName === "shell" || toolName === "bash") && outLen >= 25_000
             if (hugeRead || hugeShell) {
               architectContextNudged.add(sessionID)
+              oneShotNudgeAppended = true
               appendResultNote(
                 event.result,
                 config.language === "en"
@@ -4533,6 +4842,59 @@ export default Plugin.define({
                       hugeRead ? "≥20k" : "≥25k"
                     } 字符，会一直留在主上下文。请用 \`offset\`/\`limit\` 分片 \`read\`，用 \`head\`/\`tail\`/\`grep\` 过滤 shell 输出，并把大范围搜索交给 Model-B \`explore\` 子代理，把主上下文控制在 200k 以内。`,
               )
+            }
+          }
+        }
+        // (b.45) Consecutive single read-only shell/execute parallelization tip (independent state,
+        //        evaluated AFTER all one-shot nudges so it never collides on the same tool result).
+        if (!hookMeta.parentID && isPrimaryABAgent(hookMeta.agent)) {
+          const sbMsgID = event?.messageID ?? event?.context?.messageID
+          if (typeof sbMsgID === "string" && sbMsgID) {
+            let st = primarySerialBatchState.get(sessionID)
+            if (!st) {
+              st = {
+                currentMsgID: "",
+                startedCount: 0,
+                completedCount: 0,
+                currentMsgCandidate: false,
+                consecutiveSingleTurns: 0,
+                nudged: false,
+              }
+              primarySerialBatchState.set(sessionID, st)
+            }
+            // Failed/result-less turns still advance the state machine (breaking the streak) but
+            // are never eligible candidates for the tip.
+            const isSerialBatchCandidate =
+              !toolFailed &&
+              Boolean(event?.result) &&
+              (toolName === "execute" ||
+                ((toolName === "shell" || toolName === "bash") &&
+                  isReadOnlyExploreShell(String(event?.input?.command ?? ""))))
+            if (sbMsgID !== st.currentMsgID) {
+              if (st.currentMsgID) {
+                const wasSingle = Math.max(st.startedCount, st.completedCount) === 1
+                st.consecutiveSingleTurns =
+                  wasSingle && st.currentMsgCandidate ? st.consecutiveSingleTurns + 1 : 0
+              }
+              st.currentMsgID = sbMsgID
+              st.completedCount = 1
+              st.startedCount = Math.max(getSerialStartedCount(sessionID, sbMsgID), 1)
+              st.currentMsgCandidate = isSerialBatchCandidate
+            } else {
+              st.completedCount += 1
+              st.startedCount = Math.max(st.startedCount, getSerialStartedCount(sessionID, sbMsgID))
+              if (!isSerialBatchCandidate) st.currentMsgCandidate = false
+            }
+            if (
+              event?.result &&
+              !st.nudged &&
+              !oneShotNudgeAppended &&
+              Math.max(st.startedCount, st.completedCount) === 1 &&
+              st.currentMsgCandidate &&
+              st.consecutiveSingleTurns >= 2
+            ) {
+              st.nudged = true
+              appendResultNote(event.result, buildSerialBatchTip(config.language))
             }
           }
         }
@@ -5142,6 +5504,8 @@ export default Plugin.define({
       if (reviewParentCoderByChild.size > 500) reviewParentCoderByChild.clear()
       if (primaryToolCallCount.size > 500) primaryToolCallCount.clear()
       if (primaryExploreState.size > 500) primaryExploreState.clear()
+      if (primarySerialBatchState.size > 500) primarySerialBatchState.clear()
+      if (primarySerialBatchStartedByMsg.size > 500) primarySerialBatchStartedByMsg.clear()
       if (planSelfCheckNudged.size > 500) planSelfCheckNudged.clear()
       for (const [childID, live] of liveStates.entries()) {
         if (live.status === "running") continue
@@ -5412,6 +5776,12 @@ Please inspect this subagent yourself right now so the user does NOT have to do 
           cacheTruncationWarned.delete(targetSessionID)
           primaryToolCallCount.delete(targetSessionID)
           primaryExploreState.delete(targetSessionID)
+          primarySerialBatchState.delete(targetSessionID)
+          for (const key of Array.from(primarySerialBatchStartedByMsg.keys())) {
+            if (key.startsWith(`${targetSessionID}\u0000`)) {
+              primarySerialBatchStartedByMsg.delete(key)
+            }
+          }
           hugeReadNudged.delete(targetSessionID)
           architectContextNudged.delete(targetSessionID)
           for (const key of Array.from(planSelfCheckNudged)) {

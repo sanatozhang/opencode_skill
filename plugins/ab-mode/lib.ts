@@ -2048,3 +2048,210 @@ export function buildCacheTruncationNudge(
   }
   return `[ab-mode CACHE TRUNCATION] 当前输入约 ${inputK}k tokens，但缓存命中仅约 ${cacheK}k（<10%）——提示词缓存疑似被截断，每一步都在按全量未缓存计费。请完成当前检查点后执行 \`/compact\` 或用 \`/ab --new <新任务>\` 开新会话。`
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: Blind-review preload navigation pack
+// ---------------------------------------------------------------------------
+
+export const PRELOADED_REVIEW_MARKER = "[ab-mode Preloaded Review Context]"
+
+export interface CodeReviewPreloadInput {
+  gitStatusShort: string
+  gitDiffStat: string
+  planPath?: string
+  editedFiles?: string[]
+  verifySummaryLine?: string
+  /** Default 40. */
+  maxStatusLines?: number
+  /** Default 60. */
+  maxDiffLines?: number
+}
+
+function truncateReviewLines(
+  raw: string,
+  maxLines: number,
+): { lines: string[]; omitted: number } {
+  const normalized = raw.replace(/\r/g, "")
+  if (!normalized.trim()) return { lines: [], omitted: 0 }
+  const all = normalized.split("\n")
+  while (all.length > 0 && all[all.length - 1] === "") all.pop()
+  if (all.length <= maxLines) return { lines: all, omitted: 0 }
+  return { lines: all.slice(0, maxLines), omitted: all.length - maxLines }
+}
+
+/**
+ * Read-only navigation preload for cold-start code reviewers (`architect-review` / `coder-review`).
+ * Returns `""` when every input field is empty. Never reduces read/diff permissions.
+ */
+export function buildCodeReviewPreloadBlock(input: CodeReviewPreloadInput): string {
+  const status = truncateReviewLines(input.gitStatusShort ?? "", Math.max(1, input.maxStatusLines ?? 40))
+  const diff = truncateReviewLines(input.gitDiffStat ?? "", Math.max(1, input.maxDiffLines ?? 60))
+  const editedFiles = (input.editedFiles ?? []).filter(Boolean)
+  const planPath = (input.planPath ?? "").trim()
+  const verifySummaryLine = (input.verifySummaryLine ?? "").trim()
+  if (
+    status.lines.length === 0 &&
+    diff.lines.length === 0 &&
+    !planPath &&
+    editedFiles.length === 0 &&
+    !verifySummaryLine
+  ) {
+    return ""
+  }
+  const out: string[] = [
+    PRELOADED_REVIEW_MARKER,
+    "Read-only navigation index (full source-read and diff access is unchanged). In Turn 1, batch parallel reads of the target files below instead of spending serial turns re-running git status/diff.",
+  ]
+  if (planPath) out.push(`Plan: ${planPath}`)
+  if (editedFiles.length > 0) {
+    const shown = editedFiles.slice(0, 25)
+    out.push(
+      `Edited files (${editedFiles.length}): ${shown.join(", ")}${
+        editedFiles.length > shown.length ? `, ... (+${editedFiles.length - shown.length} more files)` : ""
+      }`,
+    )
+  }
+  if (verifySummaryLine) out.push(`Verification: ${verifySummaryLine}`)
+  if (status.lines.length > 0) {
+    out.push("git status --short:")
+    for (const line of status.lines) out.push(`  ${line}`)
+    if (status.omitted > 0) out.push(`  ... (+${status.omitted} more lines)`)
+  }
+  if (diff.lines.length > 0) {
+    out.push("git diff --stat:")
+    for (const line of diff.lines) out.push(`  ${line}`)
+    if (diff.omitted > 0) out.push(`  ... (+${diff.omitted} more lines)`)
+  }
+  return out.join("\n")
+}
+
+export interface PlanReviewPreloadInput {
+  planPath: string
+  snapshot: PlanSnapshot
+  fileExistence: Array<{ path: string; exists: boolean }>
+}
+
+/**
+ * Read-only navigation preload for cold-start plan reviewers (`plan-review-arch` / `plan-review-impl`).
+ */
+export function buildPlanReviewPreloadBlock(input: PlanReviewPreloadInput): string {
+  const planPath = (input.planPath ?? "").trim()
+  const snapshot = input.snapshot
+  const globRe = /[*?\[]/
+  const snapshotFiles = snapshot?.allowedFiles ?? []
+  const concreteInput = input.fileExistence.filter((e) => !globRe.test(e.path))
+  const inputGlobs = input.fileExistence.filter((e) => globRe.test(e.path)).map((e) => e.path)
+  const globFiles = Array.from(
+    new Set([...snapshotFiles.filter((p) => globRe.test(p)), ...inputGlobs]),
+  ).slice(0, 10)
+  const concreteFallback = snapshotFiles
+    .filter((p) => !globRe.test(p))
+    .map((p) => ({ path: p, exists: false }))
+  const entries = (concreteInput.length > 0 ? concreteInput : concreteFallback).slice(0, 30)
+  const allowedTotal = Math.max(snapshotFiles.length, concreteInput.length)
+  const verifyCommands = (snapshot?.verifyCommands ?? []).slice(0, 12)
+  const verifyTotal = snapshot?.verifyCommands?.length ?? 0
+  const out: string[] = [
+    PRELOADED_REVIEW_MARKER,
+    "Read-only navigation index (full source-read and diff access is unchanged). In Turn 1, read the plan and batch parallel reads/greps of the referenced files below.",
+    `Plan: ${planPath} (parse: ${snapshot?.parseStatus ?? "unknown"})`,
+  ]
+  if (allowedTotal > 0) {
+    out.push(`Allowed Files (${allowedTotal}):`)
+    for (const entry of entries) {
+      out.push(`  - [${entry.exists ? "exists" : "new"}] ${entry.path}`)
+    }
+    for (const glob of globFiles) {
+      out.push(`  - [glob] ${glob}`)
+    }
+    const shown = entries.length + globFiles.length
+    if (allowedTotal > shown) {
+      out.push(`  ... (+${allowedTotal - shown} more files)`)
+    }
+  }
+  if (verifyCommands.length > 0) {
+    out.push(`Verification Commands (${verifyTotal}):`)
+    for (const cmd of verifyCommands) out.push(`  - ${cmd}`)
+    if (verifyTotal > verifyCommands.length) {
+      out.push(`  ... (+${verifyTotal - verifyCommands.length} more commands)`)
+    }
+  }
+  return out.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Coder slow-tool wall-time attribution & heavy-context reuse note
+// ---------------------------------------------------------------------------
+
+export const SLOW_TOOL_THRESHOLD_MS = 60_000
+
+export interface SlowToolRecord {
+  tool: string
+  label: string
+  durationMs: number
+}
+
+/** Record a slow tool run (>= thresholdMs), keeping the top `limit` entries sorted descending. */
+export function recordSlowToolRun(
+  existing: readonly SlowToolRecord[],
+  entry: SlowToolRecord,
+  limit = 3,
+  thresholdMs = SLOW_TOOL_THRESHOLD_MS,
+): SlowToolRecord[] {
+  if (!(entry.durationMs >= thresholdMs)) return [...existing]
+  return [...existing, entry]
+    .sort((a, b) => b.durationMs - a.durationMs)
+    .slice(0, Math.max(0, limit))
+}
+
+/**
+ * Format the `- Tool wall-time breakdown:` audit line. Returns `undefined` when tool wall time is
+ * negligible (<30s) and no slow tools were recorded.
+ */
+export function formatSlowToolsAuditLine(input: {
+  elapsedMs: number
+  totalToolWallMs: number
+  slowTools: readonly SlowToolRecord[]
+}): string | undefined {
+  if (input.totalToolWallMs < 30_000 && input.slowTools.length === 0) return undefined
+  const elapsed = Math.max(0, input.elapsedMs)
+  const toolWall = Math.min(Math.max(0, input.totalToolWallMs), elapsed)
+  const modelWait = Math.max(0, elapsed - toolWall)
+  let line = `- Tool wall-time breakdown: tools ${formatDurationMs(toolWall)} / model+wait ${formatDurationMs(modelWait)}`
+  if (input.slowTools.length > 0) {
+    line += `; slow (>=60s): ${input.slowTools
+      .map((s) => `${s.label} (${formatDurationMs(s.durationMs)})`)
+      .join(", ")}`
+  }
+  return line
+}
+
+/** Advisory note appended when a coder session already carrying heavy context is reused (never denies reuse). */
+export function buildCoderReuseHeavyContextNote(input: {
+  language: "zh" | "en"
+  turns: number
+  toolCalls: number
+  totalTokens?: number
+}): string {
+  const ctxText =
+    typeof input.totalTokens === "number" && input.totalTokens > 0
+      ? input.language === "en"
+        ? `, ~${Math.round(input.totalTokens / 1000)}k ctx tokens`
+        : `，上下文约 ${Math.round(input.totalTokens / 1000)}k tokens`
+      : ""
+  if (input.language === "en") {
+    return `[ab-mode REUSE NOTE] This coder session already carries heavy context (${input.turns} turns, ${input.toolCalls} tool calls${ctxText}). Reuse is still allowed, but for unrelated or large new work consider a fresh coder to avoid carrying stale context/cost.`
+  }
+  return `[ab-mode REUSE NOTE] 当前复用的 coder 会话上下文已较重（${input.turns} 轮，${input.toolCalls} 次工具调用${ctxText}）。仍允许继续复用；若是不相关或较大的新任务，建议新开 coder 避免携带陈旧上下文与额外成本。`
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Consecutive single read-only shell/execute parallelization tip
+// ---------------------------------------------------------------------------
+
+export function buildSerialBatchTip(language: "zh" | "en"): string {
+  if (language === "en") {
+    return "[ab-mode PARALLEL TIP] Consecutive single read-only shell/execute turns detected: independent read-only `shell` calls can be batched in parallel in one turn, and independent `execute` calls can be combined via `Promise.allSettled`; keep dependent serial steps unchanged."
+  }
+  return "[ab-mode PARALLEL TIP] 检测到连续单发只读 shell/execute 轮次：相互独立的只读 `shell` 调用可在同一轮并行批量发起，独立的 `execute` 调用可用 `Promise.allSettled` 合并；有依赖的串行步骤保持不变。"
+}
