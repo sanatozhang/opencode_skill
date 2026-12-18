@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import { ABModeRpc, type ABActivityItem, type ABSubagentLiveState } from "./rpc.js"
 import {
@@ -13,21 +15,29 @@ import {
   TEMP_WRITE_ROOTS,
   applyDefaultVariant,
   buildCoderSelfReflectionNudge,
+  buildContextWatermarkNudge,
   buildPlanSelfCheckNudge,
   buildPostCoderReviewNudge,
+  buildPrimaryExploreOutsourceNudge,
   classifyVerifyRun,
   collectDeclaredVariants,
   collectMcpServerNames,
+  computeWatchdogStallThresholdMs,
+  extractExecFileStdout,
   extractPlanPathFromText,
   mcpToolDenyRules,
   extractSessionIDFromText,
   formatDurationMs,
+  hasActiveBuildProcess,
+  isCoderVerifiedCleanForSpeedGuard,
+  isLongBuildCommand,
   isPlanDocPath,
+  isReadOnlyExploreShell,
   isSessionDoneFromInfo,
   isSessionIDLike,
   isVerifyCommand,
   isWriteShellCommand,
-  matchPlanVerifyCommand,
+  matchPlanVerifyCommands,
   parseAllowedFilesFromPlanContent,
   parseEffort,
   parseExploreModelSpec,
@@ -39,6 +49,23 @@ import {
   type PathKind,
   type VerifyOutcome,
 } from "./lib.js"
+
+const execFileAsync = promisify(execFile)
+
+/** Read-only `ps` snapshot; resolves to "" on any error/timeout so callers never crash. */
+async function readPsSnapshot(): Promise<string> {
+  try {
+    // `promisify(execFile)` resolves to `{ stdout, stderr }` (not a raw string).
+    const res = await execFileAsync("ps", ["-eo", "pid,pcpu,state,args"], {
+      timeout: 2000,
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+    })
+    return extractExecFileStdout(res)
+  } catch {
+    return ""
+  }
+}
 
 /**
  * A/B Dual-Model Collaboration Plugin for OpenCode V2 (Server part)
@@ -88,6 +115,9 @@ const READ_ONLY_REVIEW_AGENTS = new Set([
   PLAN_REVIEW_IMPL_AGENT_ID,
 ])
 
+/** Cheap Model B reviewers get the larger asymmetric step budget (`reviewStepBudgetB`). */
+const MODEL_B_REVIEW_AGENTS = new Set([PLAN_REVIEW_IMPL_AGENT_ID, CODER_REVIEW_AGENT_ID])
+
 const ARCHITECT_ONLY_TOOLS = new Set([
   "ab_inspect_subagent",
   "ab_interrupt_subagent",
@@ -108,6 +138,9 @@ const WATCHDOG_SHELL_STALL_MS = 180_000
 // Model A shortly after it should have ended (capped so a hung stdin wait is still caught).
 const WATCHDOG_SHELL_TIMEOUT_GRACE_MS = 30_000
 const WATCHDOG_SHELL_MAX_STALL_MS = 15 * 60_000
+// Long build/full-test tools (`xcodebuild`, `gradlew`, `cargo build`, ...) legitimately run for
+// minutes; give them a higher base threshold instead of waking Model A prematurely.
+const WATCHDOG_LONG_BUILD_STALL_MS = 600_000
 const LIVE_STATE_RETENTION_MS = 2 * 60 * 60_000
 const WATCHDOG_COOLDOWN_MS = 300_000
 const WATCHDOG_MAX_NOTIFIES_PER_CHILD = 2
@@ -235,6 +268,10 @@ interface CoderAudit {
   stageBNudgedEditSeq: number
   /** `seq` at which this audit was last shown to Model A (re-delivered only after new activity). */
   deliveredSeq: number
+  /** True when this coder was dispatched in a parallel multi-coder wave (same round). */
+  isParallelWave: boolean
+  /** `roundsUsed` at the time this coder was dispatched (used to backfill siblings in the same wave). */
+  waveRound: number
 }
 
 interface ModelRef {
@@ -1426,8 +1463,21 @@ export default Plugin.define({
     // Context-lean guardrail one-time nudge sets
     const hugeReadNudged = new Set<string>()
     const architectContextNudged = new Set<string>()
-    const contextWatermarkNudged = new Set<string>()
+    const contextWatermarkLevel = new Map<string, 0 | 1 | 2>()
+    const primaryToolCallCount = new Map<string, number>()
     const planSelfCheckNudged = new Set<string>()
+    const primaryExploreState = new Map<
+      string,
+      { turns: Set<string>; fallbackTurns: number; usedExplore: boolean; nudged: boolean }
+    >()
+    const activeShellCommands = new Map<string, string>()
+    const resetPrimaryExploreTurns = (sid: string): void => {
+      const st = primaryExploreState.get(sid)
+      if (st) {
+        st.turns.clear()
+        st.fallbackTurns = 0
+      }
+    }
 
     // Live subagent telemetry keyed by childSessionID (pushed to TUI via ABModeRpc)
     const liveStates = new Map<string, ABSubagentLiveState>()
@@ -1489,6 +1539,7 @@ export default Plugin.define({
       return {
         effort,
         reviewStepBudget: preset.reviewStepBudget,
+        reviewStepBudgetB: preset.reviewStepBudgetB,
         reviewTimeBudgetMs: preset.reviewTimeBudgetMs,
         modelA,
         modelB,
@@ -1579,6 +1630,7 @@ export default Plugin.define({
                 const existing = liveStates.get(childID)
                 if (existing) {
                   watchdogMeta.delete(childID)
+                  activeShellCommands.delete(childID)
                   const outcome = doneRes.outcome ?? "idle"
                   const updated: ABSubagentLiveState = {
                     ...existing,
@@ -2178,6 +2230,48 @@ export default Plugin.define({
     }
 
     /**
+     * Two-tier primary Model A context watermark (150k / 220k tokens). Returns AT MOST ONE nudge per
+     * check (tier 2 wins if both thresholds are crossed), and only advances the stored level when a
+     * nudge is actually returned.
+     */
+    const maybeBuildContextWatermarkNudge = async (
+      rootSessionID: string,
+    ): Promise<string | undefined> => {
+      try {
+        const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
+        const msgs = Array.isArray(ctxResp)
+          ? ctxResp
+          : Array.isArray((ctxResp as any)?.data)
+            ? ((ctxResp as any).data as any[])
+            : []
+        let lastAssistant: any
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const role = msgs[i]?.type ?? msgs[i]?.role
+          if (role === "assistant") {
+            lastAssistant = msgs[i]
+            break
+          }
+        }
+        const tokens = lastAssistant?.tokens ?? lastAssistant?.metadata?.tokens
+        const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
+        const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
+        const total = inputTokens + cacheRead
+        const level = contextWatermarkLevel.get(rootSessionID) ?? 0
+        if (total >= 220_000 && level < 2) {
+          contextWatermarkLevel.set(rootSessionID, 2)
+          return buildContextWatermarkNudge(config.language, 2, total)
+        }
+        if (total >= 150_000 && level < 1) {
+          contextWatermarkLevel.set(rootSessionID, 1)
+          return buildContextWatermarkNudge(config.language, 1, total)
+        }
+        return undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
      * Collect Objective Coder Audits for coders of `rootSessionID` that have FINISHED and whose latest
      * activity Model A has not seen yet. Scanned at delivery time (not queued from completion events),
      * so it does not depend on event ordering and never delivers the same audit twice.
@@ -2205,37 +2299,9 @@ export default Plugin.define({
         if (lines.length > 0) blocks.push(lines.join("\n"))
       }
       if (blocks.length > 0) blocks.push(buildPostCoderReviewNudge(config.language))
-      // Architect 180k context high-watermark notice (at most once per root session)
-      if (blocks.length > 0 && !contextWatermarkNudged.has(rootSessionID)) {
-        try {
-          const ctxResp = await ctx.session.context({ sessionID: rootSessionID })
-          const msgs = Array.isArray(ctxResp)
-            ? ctxResp
-            : Array.isArray((ctxResp as any)?.data)
-              ? ((ctxResp as any).data as any[])
-              : []
-          let lastAssistant: any
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const role = msgs[i]?.type ?? msgs[i]?.role
-            if (role === "assistant") {
-              lastAssistant = msgs[i]
-              break
-            }
-          }
-          const tokens = lastAssistant?.tokens ?? lastAssistant?.metadata?.tokens
-          const inputTokens = typeof tokens?.input === "number" ? tokens.input : 0
-          const cacheRead = typeof tokens?.cache?.read === "number" ? tokens.cache.read : 0
-          if (inputTokens + cacheRead >= 180_000) {
-            contextWatermarkNudged.add(rootSessionID)
-            blocks.push(
-              config.language === "en"
-                ? "[ab-mode CONTEXT BUDGET] Main session context is ≥180k tokens. Upon PASS, advise the user to run `/compact` or `/ab --new <next task>` for subsequent unrelated tasks to avoid 200k+ context cost."
-                : "[ab-mode CONTEXT BUDGET] 当前主会话上下文已 ≥180k tokens。Review PASS 后请建议用户：后续不相关任务改用 `/compact` 或 `/ab --new <新任务>`，避免 200k+ 上下文持续计费。",
-            )
-          }
-        } catch {
-          // Ignore context inspection failures.
-        }
+      if (blocks.length > 0) {
+        const watermarkNudge = await maybeBuildContextWatermarkNudge(rootSessionID)
+        if (watermarkNudge) blocks.push(watermarkNudge)
       }
       return blocks
     }
@@ -2287,6 +2353,8 @@ export default Plugin.define({
         planVerifyObserved: new Map(),
         stageBNudgedEditSeq: -1,
         deliveredSeq: -1,
+        isParallelWave: false,
+        waveRound: 0,
       }
       coderAudits.set(coderSessionID, audit)
       return audit
@@ -3156,6 +3224,13 @@ export default Plugin.define({
             `- Plan Approval: ${eff.planApproval} | Code Review: ${eff.reviewMode}`,
             `- Rounds: ${state.roundsUsed}/${state.maxRounds} | strictScope=${eff.strictScope} | freshCoderReview=${eff.freshCoderReview} | autoWatchdog=${eff.autoWatchdog} | autoSaveDocs=${eff.autoSaveDocs}`,
           ]
+          if (input?.resetRounds === true && !effInput && eff.effort === "high") {
+            summaryLines.push(
+              config.language === "en"
+                ? "- Note: session effort is still `high`; for routine follow-up tasks you can lower it to `medium` via `ab_update_config({ effort: \"medium\" })`."
+                : "- 提示：当前会话 effort 仍为 `high`；常规后续任务可通过 `ab_update_config({ effort: \"medium\" })` 降为 `medium`。",
+            )
+          }
           return { content: summaryLines.join("\n") }
         },
       })
@@ -3431,8 +3506,11 @@ export default Plugin.define({
             tracker.turns.add(reviewMsgID)
           }
           const rootEffBrake = getEffectiveConfig(await getSessionState(permMeta.rootSessionID))
+          const reviewBudgetBrake = MODEL_B_REVIEW_AGENTS.has(event.agent)
+            ? rootEffBrake.reviewStepBudgetB
+            : rootEffBrake.reviewStepBudget
           const elapsedBrake = Date.now() - tracker.startedAt
-          const overTurns = tracker.turns.size >= rootEffBrake.reviewStepBudget + 2
+          const overTurns = tracker.turns.size >= reviewBudgetBrake + 2
           const overTime = elapsedBrake >= rootEffBrake.reviewTimeBudgetMs + 60_000
           if (overTurns || overTime) {
             event.effect = "deny"
@@ -3440,12 +3518,12 @@ export default Plugin.define({
               config.language === "en"
                 ? `[ab-mode REVIEW HARD BRAKE] Blind review exceeded its hard limit (${
                     overTurns
-                      ? `${tracker.turns.size} turns >= budget ${rootEffBrake.reviewStepBudget} + 2`
+                      ? `${tracker.turns.size} turns >= budget ${reviewBudgetBrake} + 2`
                       : `${formatDurationMs(elapsedBrake)} >= time limit + 60s`
                   }). Stop using tools and output your final structured Verdict now.`
                 : `[ab-mode REVIEW HARD BRAKE] 盲审已超过硬性上限（${
                     overTurns
-                      ? `${tracker.turns.size} 轮 >= 预算 ${rootEffBrake.reviewStepBudget} + 2`
+                      ? `${tracker.turns.size} 轮 >= 预算 ${reviewBudgetBrake} + 2`
                       : `${formatDurationMs(elapsedBrake)} >= 时限 + 60s`
                   }）。请立即停止使用工具，直接输出最终结构化 Verdict！`
             return
@@ -3488,17 +3566,20 @@ export default Plugin.define({
                 : latestCoderByParent.get(rootID)
             const cAudit = coderID ? coderAudits.get(coderID) : undefined
             if (cAudit) {
-              const allPlanCmdsPassed =
-                cAudit.planVerifyCommands.length === 0 ||
-                cAudit.planVerifyCommands.every((pc) => cAudit.planVerifyObserved.get(pc) === "passed")
-              const verifiedClean =
-                cAudit.lastEditSeq > 0 &&
-                cAudit.lastVerifySeq >= cAudit.lastEditSeq &&
-                cAudit.lastVerifyStatus === "passed" &&
-                allPlanCmdsPassed
+              const verifiedClean = isCoderVerifiedCleanForSpeedGuard({
+                lastEditSeq: cAudit.lastEditSeq,
+                lastVerifySeq: cAudit.lastVerifySeq,
+                lastVerifyStatus: cAudit.lastVerifyStatus,
+                planVerifyCommands: cAudit.planVerifyCommands,
+                planVerifyObserved: cAudit.planVerifyObserved,
+                isParallelWave: cAudit.isParallelWave,
+              })
               if (verifiedClean) {
                 const verifyCmd = event.resources.find((cmd) =>
-                  isVerifyCommand(cmd, cAudit.planVerifyCommands),
+                  isVerifyCommand(cmd, cAudit.planVerifyCommands, {
+                    workdir: (event as any)?.input?.workdir,
+                    repoRoot: ctx.location.directory,
+                  }),
                 )
                 if (verifyCmd) {
                   let block = event.agent === CODER_REVIEW_AGENT_ID
@@ -3576,6 +3657,17 @@ export default Plugin.define({
             event.input.timeout > 0
               ? event.input.timeout
               : null
+          if (toolName === "shell" || toolName === "bash") {
+            const shellCmd = String(event?.input?.command ?? "").trim()
+            if (shellCmd) {
+              const prevCmd = activeShellCommands.get(sessionID)
+              // Parallel shells in one session: keep an existing long-build command instead of
+              // letting a short sibling shell overwrite (and later erase) it.
+              if (!prevCmd || isLongBuildCommand(shellCmd) || !isLongBuildCommand(prevCmd)) {
+                activeShellCommands.set(sessionID, shellCmd)
+              }
+            }
+          }
           void upsertLiveActivity(sessionID, {
             agent: meta.agent,
             status: "running",
@@ -3677,12 +3769,68 @@ export default Plugin.define({
         if (!isOwnedByThisLocation(hookMeta)) return
         const toolName = String(event?.tool ?? "")
         const workdir = ctx.location.directory
+        if (toolName === "shell" || toolName === "bash") {
+          const completedCmd = String(event?.input?.command ?? "").trim()
+          // Only clear when the completed shell matches the tracked command (parallel shell safety:
+          // a finished short command must not erase a still-running long build command).
+          if (!completedCmd || activeShellCommands.get(sessionID) === completedCmd) {
+            activeShellCommands.delete(sessionID)
+          }
+        }
 
         // (0) Deliver queued Objective Coder Audits to Model A on its next tool call in the root session
         //     (typically the `git status` / `git diff` it runs right after a coder's <background-result>).
         if (!hookMeta.parentID && event?.result && toolName !== "ab_inspect_subagent") {
           const blocks = await collectUndeliveredAudits(sessionID)
           if (blocks.length > 0) appendResultNote(event.result, blocks.join("\n\n"))
+        }
+
+        // (0.4) Primary Model A cost guardrails (trailing result notes only -> 0 KV cache break)
+        if (
+          !hookMeta.parentID &&
+          isPrimaryABAgent(hookMeta.agent) &&
+          event?.status === "completed" &&
+          event?.result
+        ) {
+          let exploreState = primaryExploreState.get(sessionID)
+          if (!exploreState) {
+            exploreState = { turns: new Set(), fallbackTurns: 0, usedExplore: false, nudged: false }
+            primaryExploreState.set(sessionID, exploreState)
+          }
+          if (toolName === "subagent" && String(event?.input?.agent ?? "") === "explore") {
+            exploreState.usedExplore = true
+            exploreState.turns.clear()
+            exploreState.fallbackTurns = 0
+          } else {
+            const shellCmd =
+              toolName === "shell" || toolName === "bash"
+                ? String(event?.input?.command ?? "")
+                : ""
+            const explored =
+              toolName === "read" ||
+              toolName === "grep" ||
+              toolName === "glob" ||
+              (shellCmd.length > 0 && isReadOnlyExploreShell(shellCmd))
+            if (explored) {
+              const msgID = event?.messageID ?? event?.context?.messageID
+              if (typeof msgID === "string" && msgID) {
+                exploreState.turns.add(msgID)
+              } else {
+                exploreState.fallbackTurns += 1
+              }
+              const turnCount = exploreState.turns.size || exploreState.fallbackTurns
+              if (!exploreState.usedExplore && !exploreState.nudged && turnCount >= 3) {
+                exploreState.nudged = true
+                appendResultNote(event.result, buildPrimaryExploreOutsourceNudge(config.language))
+              }
+            }
+          }
+          const callCount = (primaryToolCallCount.get(sessionID) ?? 0) + 1
+          primaryToolCallCount.set(sessionID, callCount)
+          if (callCount % 6 === 0) {
+            const nudge = await maybeBuildContextWatermarkNudge(sessionID)
+            if (nudge) appendResultNote(event.result, nudge)
+          }
         }
 
         // (0.5) Auto-track the active plan doc whenever Model A writes/edits a plan file under
@@ -3703,6 +3851,7 @@ export default Plugin.define({
             const parsedVerify = parseVerifyCommandsFromPlan(absPlan)
             if (parsedVerify.length > 0) state.verifyCommands = parsedVerify
             await saveSessionState(sessionID, state)
+            resetPrimaryExploreTurns(sessionID)
             const planNudgeKey = `${sessionID}:${absPlan}`
             if (toolName === "write" && event?.result && !planSelfCheckNudged.has(planNudgeKey)) {
               planSelfCheckNudged.add(planNudgeKey)
@@ -3747,6 +3896,7 @@ export default Plugin.define({
               state.lastWaveKey = waveKey
               state.lastWaveAt = now
             }
+            resetPrimaryExploreTurns(sessionID)
             if (childSessionID) {
               state.coderSessionID = childSessionID
               latestCoderByParent.set(sessionID, childSessionID)
@@ -3755,6 +3905,19 @@ export default Plugin.define({
               audit.planPath = state.planPath
               audit.freshReviewsThisRound = 0
               audit.selfReflectionNudgesThisRound = 0
+              audit.waveRound = state.roundsUsed
+              audit.isParallelWave = parallelSameWave
+              if (parallelSameWave) {
+                for (const other of coderAudits.values()) {
+                  if (other === audit) continue
+                  if (
+                    other.parentSessionID === sessionID &&
+                    other.waveRound === state.roundsUsed
+                  ) {
+                    other.isParallelWave = true
+                  }
+                }
+              }
               if (state.allowedFiles?.length) audit.allowedFiles = [...state.allowedFiles]
               if (state.verifyCommands?.length) audit.planVerifyCommands = [...state.verifyCommands]
               void upsertLiveActivity(childSessionID, {
@@ -3900,18 +4063,21 @@ export default Plugin.define({
           TRACKED_SUBAGENTS.has(hookMeta.agent) &&
           !hugeReadNudged.has(sessionID)
         ) {
+          const readonlyReviewer = READ_ONLY_REVIEW_AGENTS.has(hookMeta.agent)
+          const hugeReadThreshold = readonlyReviewer ? 15_000 : 30_000
+          const hugeReadLabel = readonlyReviewer ? "15k" : "30k"
           if (
             toolName === "read" &&
             event?.input?.offset == null &&
             event?.input?.limit == null &&
-            collectResultText(event.result).length >= 30_000
+            collectResultText(event.result).length >= hugeReadThreshold
           ) {
             hugeReadNudged.add(sessionID)
             appendResultNote(
               event.result,
               config.language === "en"
-                ? "[ab-mode CONTEXT TIP] That unsliced full-file read was ≥30k chars. Use `grep` to find exact lines, then `read` with `offset` + `limit` (batch parallel slices) to keep your context lean."
-                : "[ab-mode CONTEXT TIP] 刚才未分片的整文件读取 ≥30k 字符。请先用 `grep` 定位精确行号，再用 \`read\` 带 \`offset\`/\`limit\` 分片（可并行批量读），保持上下文精简。",
+                ? `[ab-mode CONTEXT TIP] That unsliced full-file read was ≥${hugeReadLabel} chars. Use \`grep\` to find exact lines, then \`read\` with \`offset\` + \`limit\` (batch parallel slices) to keep your context lean.`
+                : `[ab-mode CONTEXT TIP] 刚才未分片的整文件读取 ≥${hugeReadLabel} 字符。请先用 \`grep\` 定位精确行号，再用 \`read\` 带 \`offset\`/\`limit\` 分片（可并行批量读），保持上下文精简。`,
             )
           }
         }
@@ -3935,7 +4101,9 @@ export default Plugin.define({
           }
           const turnCount = tracker.turns.size || tracker.fallbackTurns
           const rootEffForBudget = getEffectiveConfig(await getSessionState(hookMeta.rootSessionID))
-          const budget = rootEffForBudget.reviewStepBudget
+          const budget = MODEL_B_REVIEW_AGENTS.has(hookMeta.agent)
+            ? rootEffForBudget.reviewStepBudgetB
+            : rootEffForBudget.reviewStepBudget
           const elapsedMs = Date.now() - tracker.startedAt
           const overTime = elapsedMs >= rootEffForBudget.reviewTimeBudgetMs
           if ((turnCount >= budget || overTime) && turnCount > tracker.lastNudgedTurn) {
@@ -4025,7 +4193,12 @@ export default Plugin.define({
           }
           // Only real build/test/lint tools or the plan's own Section 7 commands count as verification
           // (`mkdir`, `npm install`, ad-hoc scripts no longer satisfy "verified after last edit").
-          if (isVerifyCommand(cmd, audit.planVerifyCommands)) {
+          if (
+            isVerifyCommand(cmd, audit.planVerifyCommands, {
+              workdir: event?.input?.workdir,
+              repoRoot: workdir,
+            })
+          ) {
             const exitCode = extractShellExitCode(event.result)
             // Exit codes hidden by a pipe (`pytest | tail -3`) or `|| true` no longer count as a pass;
             // failure signatures in the output always win.
@@ -4041,8 +4214,11 @@ export default Plugin.define({
             const shortCmd = cmd.length > 90 ? `${cmd.slice(0, 90)}…` : cmd
             audit.verifyCommands.push({ cmd: shortCmd, status, exitCode })
             if (audit.verifyCommands.length > 5) audit.verifyCommands.shift()
-            const planCmd = matchPlanVerifyCommand(cmd, audit.planVerifyCommands)
-            if (planCmd) audit.planVerifyObserved.set(planCmd, status)
+            const matchedPlanCmds = matchPlanVerifyCommands(cmd, audit.planVerifyCommands, {
+              workdir: event?.input?.workdir,
+              repoRoot: workdir,
+            })
+            for (const planCmd of matchedPlanCmds) audit.planVerifyObserved.set(planCmd, status)
 
             if (status === "failed") {
               appendResultNote(
@@ -4223,6 +4399,7 @@ export default Plugin.define({
               }
               liveStates.set(targetSid, fallbackState)
               watchdogMeta.delete(targetSid)
+              activeShellCommands.delete(targetSid)
               emitLiveState(fallbackState)
               continue
             }
@@ -4293,6 +4470,7 @@ export default Plugin.define({
 
             if (isTerminalSuccess) {
               watchdogMeta.delete(targetSid)
+              activeShellCommands.delete(targetSid)
               const prevLive = liveStates.get(targetSid)
               const durLabel = prevLive
                 ? ` (${formatDurationMs(Date.now() - prevLive.startedAt)}, ${prevLive.stepCount} 步)`
@@ -4308,6 +4486,7 @@ export default Plugin.define({
               })
             } else if (isTerminalError) {
               watchdogMeta.delete(targetSid)
+              activeShellCommands.delete(targetSid)
               await upsertLiveActivity(targetSid, {
                 status: "error",
                 activeTool: null,
@@ -4330,13 +4509,16 @@ export default Plugin.define({
     // 7.5 Background Watchdog: auto-reconcile stale states and wake Architect to inspect/heal hung subagents
     const pruneStaleLiveStates = (now: number) => {
       if (architectContextNudged.size > 500) architectContextNudged.clear()
-      if (contextWatermarkNudged.size > 500) contextWatermarkNudged.clear()
+      if (contextWatermarkLevel.size > 500) contextWatermarkLevel.clear()
+      if (primaryToolCallCount.size > 500) primaryToolCallCount.clear()
+      if (primaryExploreState.size > 500) primaryExploreState.clear()
       if (planSelfCheckNudged.size > 500) planSelfCheckNudged.clear()
       for (const [childID, live] of liveStates.entries()) {
         if (live.status === "running") continue
         if (now - live.lastActivityAt < LIVE_STATE_RETENTION_MS) continue
         liveStates.delete(childID)
         watchdogMeta.delete(childID)
+        activeShellCommands.delete(childID)
         lastHeartbeatEmitAt.delete(childID)
         sessionMetaCache.delete(childID)
         reviewerTrackers.delete(childID)
@@ -4349,6 +4531,7 @@ export default Plugin.define({
       if (watchdogTickRunning) return // never overlap ticks (slow host calls)
       watchdogTickRunning = true
       const now = Date.now()
+      const wokenRootsThisTick = new Set<string>()
       try {
         pruneStaleLiveStates(now)
         for (const [childID, live] of liveStates.entries()) {
@@ -4362,6 +4545,7 @@ export default Plugin.define({
 
             if (doneInfo.done) {
               watchdogMeta.delete(childID)
+              activeShellCommands.delete(childID)
               const outcome = doneInfo.outcome ?? "idle"
               await upsertLiveActivity(childID, {
                 status: outcome === "failed" || outcome === "interrupted" ? "error" : "idle",
@@ -4423,18 +4607,49 @@ export default Plugin.define({
 
             const silentMs = now - live.lastActivityAt
             const isShell = live.activeTool === "shell" || live.activeTool === "bash"
-            const stallThresholdMs = isShell
-              ? live.activeToolTimeoutMs && live.activeToolTimeoutMs > 0
-                ? Math.min(
-                    WATCHDOG_SHELL_MAX_STALL_MS,
-                    Math.max(WATCHDOG_SHELL_STALL_MS, live.activeToolTimeoutMs + WATCHDOG_SHELL_TIMEOUT_GRACE_MS),
-                  )
-                : WATCHDOG_SHELL_STALL_MS
-              : WATCHDOG_NON_SHELL_STALL_MS
+            const activeShellCmd = activeShellCommands.get(childID)
+            const stallThresholdMs = computeWatchdogStallThresholdMs({
+              isShell,
+              activeShellCmd,
+              activeToolTimeoutMs: live.activeToolTimeoutMs,
+              shellStallMs: WATCHDOG_SHELL_STALL_MS,
+              longBuildStallMs: WATCHDOG_LONG_BUILD_STALL_MS,
+              nonShellStallMs: WATCHDOG_NON_SHELL_STALL_MS,
+              timeoutGraceMs: WATCHDOG_SHELL_TIMEOUT_GRACE_MS,
+              maxStallMs: WATCHDOG_SHELL_MAX_STALL_MS,
+            })
             if (silentMs < stallThresholdMs) continue
 
             if (wMeta.notifyCount >= WATCHDOG_MAX_NOTIFIES_PER_CHILD) continue
             if (wMeta.lastNotifiedAt > 0 && now - wMeta.lastNotifiedAt < WATCHDOG_COOLDOWN_MS) continue
+
+            // Long-build process pre-check (AFTER cooldown gating, BEFORE waking Model A):
+            // if a CPU-active build process is still compiling, only emit a TUI notice and wait.
+            // If `ps` fails or finds nothing, fall through to the normal Watchdog wake.
+            if (
+              isShell &&
+              activeShellCmd &&
+              isLongBuildCommand(activeShellCmd) &&
+              silentMs < WATCHDOG_SHELL_MAX_STALL_MS
+            ) {
+              const psStdout = await readPsSnapshot()
+              if (psStdout && hasActiveBuildProcess(psStdout, activeShellCmd)) {
+                wMeta.lastNotifiedAt = now
+                watchdogMeta.set(childID, wMeta)
+                await upsertLiveActivity(childID, {
+                  preserveTimestamp: true,
+                  event: {
+                    time: now,
+                    kind: "warn",
+                    label: "Watchdog: 检测到活跃构建进程仍在编译，继续等待（未唤醒 Model A）",
+                  },
+                })
+                continue
+              }
+            }
+
+            // At most one synthetic wake per root session per tick (parallel coders share a root).
+            if (wokenRootsThisTick.has(live.rootSessionID)) continue
 
             // Only wake Architect / Investigator when the main session is idle (never interrupt a running turn)
             const rootResp = await ctx.session.get({ sessionID: live.rootSessionID })
@@ -4446,6 +4661,7 @@ export default Plugin.define({
               typeof rootBusy === "number" && (typeof rootIdle !== "number" || rootBusy > rootIdle)
             if (rootIsBusy) continue
 
+            wokenRootsThisTick.add(live.rootSessionID)
             wMeta.lastNotifiedAt = now
             wMeta.notifyCount += 1
             watchdogMeta.set(childID, wMeta)

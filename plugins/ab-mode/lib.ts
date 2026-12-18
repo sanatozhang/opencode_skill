@@ -609,34 +609,426 @@ function normalizeCmd(cmd: string): string {
   return cmd.replace(/\s+/g, " ").trim()
 }
 
-/**
- * Returns the plan verification command executed by `cmd`, if any. Only forward containment counts
- * (`cd app && make verify` runs `make verify`); a fragment of a plan command (`cd repo`, `npm run`)
- * never counts as running it.
- */
-export function matchPlanVerifyCommand(cmd: string, planCommands: string[]): string | undefined {
-  const c = normalizeCmd(cmd)
-  if (!c) return undefined
-  for (const raw of planCommands) {
-    const p = normalizeCmd(raw)
-    if (p.length < 4) continue
-    if (c === p) return raw
-    const idx = c.indexOf(p)
-    if (idx < 0) continue
-    const before = idx === 0 ? "" : c[idx - 1]!
-    const after = c[idx + p.length] ?? ""
+function boundaryContainsNormalized(haystack: string, needle: string): boolean {
+  if (!needle) return false
+  if (haystack === needle) return true
+  let idx = haystack.indexOf(needle)
+  while (idx >= 0) {
+    const before = idx === 0 ? "" : haystack[idx - 1]!
+    const after = haystack[idx + needle.length] ?? ""
     const okBefore = idx === 0 || /[\s;&|(]/.test(before)
     const okAfter = after === "" || /[\s;&|)]/.test(after)
-    if (okBefore && okAfter) return raw
+    if (okBefore && okAfter) return true
+    idx = haystack.indexOf(needle, idx + 1)
   }
-  return undefined
+  return false
+}
+
+export interface MatchPlanVerifyOptions {
+  workdir?: string
+  repoRoot?: string
+}
+
+function findLastTopLevelPipe(raw: string): number {
+  let quote = ""
+  let last = -1
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (quote) {
+      if (quote === '"' && ch === "\\") {
+        i++
+        continue
+      }
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === "|") {
+      const prev = raw[i - 1]
+      const next = raw[i + 1]
+      if (prev !== "|" && next !== "|") last = i
+    }
+  }
+  return last
+}
+
+function stripTrailingFilterPipes(raw: string): string {
+  let s = raw.trim()
+  const filterRe = /^\s*(?:tail|head|grep|egrep|fgrep|tee)\b/i
+  for (let i = 0; i < 8; i++) {
+    const idx = findLastTopLevelPipe(s)
+    if (idx < 0) break
+    if (!filterRe.test(s.slice(idx + 1))) break
+    s = s.slice(0, idx).trim()
+  }
+  return s
+}
+
+function stripTopLevelRedirects(raw: string): string {
+  let out = ""
+  let quote = ""
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (quote) {
+      out += ch
+      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
+        out += raw[++i]
+        continue
+      }
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (raw.startsWith("2>&1", i)) {
+      i += 3
+      out += " "
+      continue
+    }
+    if (raw.startsWith("2>/dev/null", i)) {
+      i += 10
+      out += " "
+      continue
+    }
+    out += ch
+  }
+  return out.replace(/[ \t]{2,}/g, " ").trim()
+}
+
+/** Strip leading `set -o pipefail;` / `set -euo pipefail;` wrappers and trailing filter pipes / `2>&1`. */
+function stripVerifyWrappers(raw: string): string {
+  let s = raw.trim()
+  for (let i = 0; i < 4; i++) {
+    const next = s.replace(/^set\s+[^;&|]*(?:&&|;)\s*/, "")
+    if (next === s) break
+    s = next
+  }
+  for (let i = 0; i < 8; i++) {
+    const before = s
+    s = stripTrailingFilterPipes(s)
+    s = stripTopLevelRedirects(s)
+    if (s === before) break
+  }
+  return s.trim()
+}
+
+function extractLeadingCd(raw: string): { dir?: string; rest: string } {
+  const s = raw.trim()
+  const m = s.match(
+    /^cd\s+((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|]+))(?:\s*(?:&&|;)\s*([\s\S]*))?$/,
+  )
+  if (!m) return { rest: s }
+  return { dir: unquoteValue(m[1]!), rest: (m[2] ?? "").trim() }
+}
+
+function canonicalDirForMatch(dir: string, repoRoot: string | undefined): string {
+  const raw = dir.trim().replace(/\\/g, "/")
+  if (typeof repoRoot === "string" && repoRoot.trim()) {
+    return path
+      .resolve(expandHomeDir(repoRoot.trim()), expandHomeDir(raw))
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+  }
+  return path.posix
+    .normalize(raw)
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "")
+}
+
+function dirsCompatible(
+  execDir: string | undefined,
+  planDir: string | undefined,
+  repoRoot: string | undefined,
+): boolean {
+  if (!planDir) return true
+  if (!execDir) return false
+  const pe = canonicalDirForMatch(execDir, repoRoot)
+  const pp = canonicalDirForMatch(planDir, repoRoot)
+  if (!pp) return true
+  if (pe === pp) return true
+  return pe.endsWith(`/${pp}`)
+}
+
+function splitShellList(raw: string): string[] {
+  const out: string[] = []
+  let start = 0
+  let quote = ""
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (quote) {
+      if (quote === '"' && ch === "\\") {
+        i++
+        continue
+      }
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    const two = raw.slice(i, i + 2)
+    if (two === "&&" || two === "||") {
+      out.push(raw.slice(start, i))
+      i += 1
+      start = i + 1
+      continue
+    }
+    if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
+      out.push(raw.slice(start, i))
+      start = i + 1
+    }
+  }
+  out.push(raw.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+
+function normalizeVerifyMatchSegment(segment: string): string {
+  let s = stripTopLevelRedirects(segment)
+  s = stripTrailingFilterPipes(s)
+  s = normalizeVerifySegment(s).replace(/\s+/g, " ").trim()
+  if (/^\.\/gradlew\b/.test(s)) s = s.slice(2)
+  return s
+}
+
+function canonicalVerifySegment(seg: string): string {
+  return seg.replace(/^python[0-9.]*\s+-m\s+/, "")
+}
+
+function verifySegmentsMatch(planSeg: string, execSeg: string): boolean {
+  const p = canonicalVerifySegment(planSeg)
+  const e = canonicalVerifySegment(execSeg)
+  if (!p || !e) return false
+  return boundaryContainsNormalized(e, p)
+}
+
+function isSignificantVerifySegment(seg: string): boolean {
+  if (seg.length < 4) return false
+  if (/^(?:cd|set)\b/.test(seg)) return false
+  return true
+}
+
+/**
+ * Returns every plan verification command executed by `cmd`. Handles leading `cd` / `workdir`
+ * directories, wrapper stripping (`set -o pipefail;`, trailing `| tail/head/grep/tee`, `2>&1`),
+ * `&&`/`;` chain segments, `./gradlew` vs `gradlew`, and `python -m pytest` vs `pytest` equivalence.
+ * Only forward containment counts (`cd app && make verify` runs `make verify`); a fragment of a plan
+ * command (`cd repo`, `npm run`) never counts as running it.
+ */
+export function matchPlanVerifyCommands(
+  cmd: string,
+  planCommands: string[],
+  opts?: MatchPlanVerifyOptions,
+): string[] {
+  const matched: string[] = []
+  const c = normalizeCmd(cmd)
+  if (!c) return matched
+
+  const execStripped = stripVerifyWrappers(cmd)
+  const execCd = extractLeadingCd(execStripped)
+  const execCore = stripVerifyWrappers(execCd.rest)
+  const execDir = execCd.dir ?? (opts?.workdir && opts.workdir.trim() ? opts.workdir.trim() : undefined)
+  const execSegments = splitShellList(execCore)
+    .map(normalizeVerifyMatchSegment)
+    .filter(Boolean)
+
+  for (const raw of planCommands) {
+    if (matched.includes(raw)) continue
+    const p = normalizeCmd(raw)
+    if (p.length < 4) continue
+    // Fast path: direct boundary-aware containment on the normalized strings.
+    if (boundaryContainsNormalized(c, p)) {
+      matched.push(raw)
+      continue
+    }
+
+    const planStripped = stripVerifyWrappers(raw)
+    const planCd = extractLeadingCd(planStripped)
+    const planCore = stripVerifyWrappers(planCd.rest)
+    if (!planCore) continue
+    if (!dirsCompatible(execDir, planCd.dir, opts?.repoRoot)) continue
+
+    const planSegments = splitShellList(planCore)
+      .map(normalizeVerifyMatchSegment)
+      .filter(isSignificantVerifySegment)
+    if (planSegments.length === 0) continue
+    if (planSegments.every((ps) => execSegments.some((es) => verifySegmentsMatch(ps, es)))) {
+      matched.push(raw)
+    }
+  }
+  return matched
+}
+
+/**
+ * Returns the first plan verification command executed by `cmd`, if any.
+ */
+export function matchPlanVerifyCommand(
+  cmd: string,
+  planCommands: string[],
+  opts?: MatchPlanVerifyOptions,
+): string | undefined {
+  return matchPlanVerifyCommands(cmd, planCommands, opts)[0]
 }
 
 /** A shell command counts as verification only if it runs a known build/test/lint tool or a plan Section 7 command. */
-export function isVerifyCommand(cmd: string, planCommands: string[] = []): boolean {
+export function isVerifyCommand(
+  cmd: string,
+  planCommands: string[] = [],
+  opts?: MatchPlanVerifyOptions,
+): boolean {
   if (!cmd.trim()) return false
-  if (matchPlanVerifyCommand(cmd, planCommands)) return true
+  if (matchPlanVerifyCommand(cmd, planCommands, opts)) return true
   return looksLikeVerifyTool(cmd)
+}
+
+/**
+ * True when a coder's post-edit verification is clean enough for the blind-review Speed Guard to
+ * skip duplicate test/build runs. In parallel waves each sibling coder owns a subset of the Section 7
+ * commands, so 1+ observed pass with zero failed/unknown observations counts as clean.
+ */
+export function isCoderVerifiedCleanForSpeedGuard(input: {
+  lastEditSeq: number
+  lastVerifySeq: number
+  lastVerifyStatus: VerifyOutcome | "none"
+  planVerifyCommands: string[]
+  planVerifyObserved: ReadonlyMap<string, VerifyOutcome>
+  isParallelWave?: boolean
+}): boolean {
+  const base =
+    input.lastEditSeq > 0 &&
+    input.lastVerifySeq >= input.lastEditSeq &&
+    input.lastVerifyStatus === "passed"
+  if (!base) return false
+  if (input.planVerifyCommands.length === 0) return true
+  if (input.planVerifyCommands.every((pc) => input.planVerifyObserved.get(pc) === "passed")) return true
+  if (input.isParallelWave === true) {
+    let anyPassed = false
+    for (const outcome of input.planVerifyObserved.values()) {
+      if (outcome === "passed") anyPassed = true
+      else if (outcome === "failed" || outcome === "unknown") return false
+    }
+    return anyPassed
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog long-build detection & process pre-check
+// ---------------------------------------------------------------------------
+
+const ACTIVE_BUILD_PROCESS_SIGNATURES: Array<{ detect: RegExp; signature: RegExp }> = [
+  { detect: /\bxcodebuild\b/i, signature: /\b(?:xcodebuild|swift-frontend|swiftc|clang|ld|ibtool|actool)\b/ },
+  { detect: /\bgradlew?\b/i, signature: /\b(?:gradle|java|kotlin)\b/ },
+  { detect: /\bcargo\b/i, signature: /\b(?:cargo|rustc)\b/ },
+  {
+    detect: /\bgo\s+(?:test|build)\b/i,
+    signature: /\bgo\s+(?:test|build)\b|\/(?:compile|link)\b|\.test\b/,
+  },
+  {
+    detect: /\bswift\s+(?:build|test)\b/i,
+    signature: /swift-frontend|swiftc|\bswift\s+(?:build|test)\b|\bclang\b/,
+  },
+  { detect: /\bdocker\b/i, signature: /\b(?:docker|buildkit)\b/ },
+  {
+    detect: /\b(?:npm|pnpm|yarn|bun)\b/i,
+    signature: /\b(?:vite|webpack|esbuild|tsc|next|rollup|turbo|npm|pnpm|yarn|bun)\b/,
+  },
+  { detect: /\bbazel\b/i, signature: /\b(?:bazel|java)\b/ },
+  { detect: /\bmvn\b/i, signature: /\b(?:mvn|java)\b/ },
+  { detect: /\bflutter\b/i, signature: /\b(?:flutter|dart)\b/ },
+  { detect: /\bcmake\b/i, signature: /\b(?:cmake|ninja|make|clang|cc)\b/ },
+  { detect: /\bpod\s+install\b/i, signature: /\b(?:pod|ruby)\b/ },
+]
+
+/** True when a shell command runs a slow full build / full test tool (long-build watchdog tier). */
+export function isLongBuildCommand(cmd: string): boolean {
+  if (!cmd || !cmd.trim()) return false
+  for (const rawSegment of splitSegments(stripQuotes(cmd))) {
+    const seg = normalizeVerifySegment(rawSegment)
+    if (/^xcodebuild\b/i.test(seg)) return true
+    if (/^(?:\.\/)?gradlew?\b/i.test(seg)) return true
+    if (/^cargo\s+(?:build|test|clippy|nextest|check)\b/i.test(seg)) return true
+    if (/^go\s+(?:test|build)\b/i.test(seg)) {
+      if (/(?:^|\s)-race(?:\s|$)|(?:^|\s)\.\/\.\.\.(?:\s|$)/.test(seg)) return true
+      continue
+    }
+    if (/^swift\s+(?:build|test)\b/i.test(seg)) return true
+    if (/^docker\s+(?:build|compose\s+build)\b/i.test(seg)) return true
+    if (/^bazel\s+(?:build|test)\b/i.test(seg)) return true
+    if (/^mvn\b/i.test(seg)) return true
+    if (/^cmake\s+--build\b/i.test(seg)) return true
+    if (/^flutter\s+(?:build|test)\b/i.test(seg)) return true
+    if (/^pod\s+install\b/i.test(seg)) return true
+    if (/^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b/i.test(seg)) return true
+  }
+  return false
+}
+
+/** Adaptive watchdog stall threshold: long builds get a higher base, explicit timeouts get grace. */
+export function computeWatchdogStallThresholdMs(input: {
+  isShell: boolean
+  activeShellCmd?: string
+  activeToolTimeoutMs?: number | null
+  shellStallMs: number
+  longBuildStallMs: number
+  nonShellStallMs: number
+  timeoutGraceMs: number
+  maxStallMs: number
+}): number {
+  if (!input.isShell) return input.nonShellStallMs
+  const base = input.activeShellCmd && isLongBuildCommand(input.activeShellCmd)
+    ? input.longBuildStallMs
+    : input.shellStallMs
+  if (input.activeToolTimeoutMs && input.activeToolTimeoutMs > 0) {
+    return Math.min(input.maxStallMs, Math.max(base, input.activeToolTimeoutMs + input.timeoutGraceMs))
+  }
+  return Math.min(input.maxStallMs, base)
+}
+
+/**
+ * Normalize a `promisify(execFile)` result to stdout text. Node resolves to `{ stdout, stderr }`
+ * (NOT a raw string), while raw/mocked callers may pass a string; anything else becomes "".
+ */
+export function extractExecFileStdout(result: unknown): string {
+  if (typeof result === "string") return result
+  if (result && typeof result === "object") {
+    const stdout = (result as { stdout?: unknown }).stdout
+    if (typeof stdout === "string") return stdout
+  }
+  return ""
+}
+
+/**
+ * Parse `ps -eo pid,pcpu,state,args` (or `pid,pcpu,state,comm,args`) output and return true only
+ * when a live, CPU-active (`pcpu > 0`) process matching the active shell command's build tool exists.
+ * Ignores header lines, zombie (`Z*`) / stopped (`T*`) states, `ps` itself, idle daemons (`0.0%` CPU),
+ * and bare `node`.
+ */
+export function hasActiveBuildProcess(psOutput: string, activeShellCmd: string): boolean {
+  if (!psOutput || !activeShellCmd) return false
+  const signatures = ACTIVE_BUILD_PROCESS_SIGNATURES.filter((entry) =>
+    entry.detect.test(activeShellCmd),
+  ).map((entry) => entry.signature)
+  if (signatures.length === 0) return false
+
+  for (const rawLine of psOutput.split(/\r?\n/)) {
+    const m = rawLine.match(/^\s*(\d+)\s+([\d.]+)\s+(\S+)\s+(.*)$/)
+    if (!m) continue
+    const pcpu = Number.parseFloat(m[2]!)
+    const state = m[3]!
+    const command = m[4]!.trim()
+    if (!Number.isFinite(pcpu) || pcpu <= 0) continue
+    if (/^[ZT]/.test(state)) continue
+    if (/^(?:\/\S*\/)?ps(?:\s|$)/.test(command)) continue
+    if (signatures.some((sig) => sig.test(command))) return true
+  }
+  return false
 }
 
 export function classifyExitCode(exitCode: number | undefined, toolFailed: boolean): VerifyOutcome {
@@ -972,6 +1364,8 @@ export interface ABEffortPreset {
   exploreVariant: "low" | "medium"
   /** Max LLM turns for read-only blind reviewers before appending a hard converge-now budget nudge. */
   reviewStepBudget: number
+  /** Asymmetric max LLM turns for cheap Model B blind reviewers (plan-review-impl / coder-review). */
+  reviewStepBudgetB: number
   /** Wall-clock budget (ms) for read-only blind reviewers before the same converge-now nudge. */
   reviewTimeBudgetMs: number
 }
@@ -986,6 +1380,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     reviewVariant: "low",
     exploreVariant: "low",
     reviewStepBudget: 5,
+    reviewStepBudgetB: 6,
     reviewTimeBudgetMs: 3 * 60_000,
   },
   medium: {
@@ -998,6 +1393,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     reviewVariant: "low",
     exploreVariant: "low",
     reviewStepBudget: 6,
+    reviewStepBudgetB: 9,
     reviewTimeBudgetMs: 5 * 60_000,
   },
   high: {
@@ -1009,6 +1405,7 @@ export const EFFORT_PRESETS: Record<ABEffort, ABEffortPreset> = {
     reviewVariant: "medium",
     exploreVariant: "medium",
     reviewStepBudget: 9,
+    reviewStepBudgetB: 12,
     reviewTimeBudgetMs: 8 * 60_000,
   },
 }
@@ -1120,6 +1517,74 @@ export function formatDurationMs(ms: number): string {
   const min = Math.floor(sec / 60)
   const rem = sec % 60
   return `${min}m${rem < 10 ? "0" : ""}${rem}s`
+}
+
+// ---------------------------------------------------------------------------
+// Primary Model A cost-saving helpers (explore outsourcing, context watermark)
+// ---------------------------------------------------------------------------
+
+const READ_ONLY_EXPLORE_BINS = new Set([
+  "rg", "grep", "egrep", "fgrep", "ag", "ack",
+  "ls", "find", "fd", "tree", "stat", "file", "pwd", "du", "df", "diff",
+  "cat", "head", "tail", "wc", "nl", "sed", "awk", "cut", "tr", "sort", "uniq",
+  "less", "more", "jq", "yq", "strings", "xxd", "hexdump", "od",
+  "which", "realpath", "dirname", "basename",
+])
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "log", "show", "blame", "grep", "ls-files", "rev-parse", "branch", "tag", "remote",
+  "describe", "shortlog", "cat-file", "show-ref", "for-each-ref", "ls-tree",
+])
+
+/** True for read-only inspection shell commands (not writes, not `git diff`/`git status`, not verification). */
+export function isReadOnlyExploreShell(cmd: string): boolean {
+  if (!cmd || !cmd.trim()) return false
+  if (isWriteShellCommand(cmd)) return false
+  if (isVerifyCommand(cmd)) return false
+  const segments = splitSegments(stripQuotes(cmd))
+  if (segments.length === 0) return false
+  let sawExplore = false
+  for (const segment of segments) {
+    const { bin, rest } = segmentCommand(segment)
+    if (!bin) continue
+    if (bin === "cd" || bin === "true") continue
+    if (bin === "git") {
+      const sub = rest.replace(/^(?:-C\s+\S+\s+|-c\s+\S+\s+|--[\w-]+\s+)*/, "")
+      const verb = sub.split(/\s+/)[0] ?? ""
+      if (verb === "diff" || verb === "status") return false
+      if (!READ_ONLY_GIT_SUBCOMMANDS.has(verb)) return false
+      sawExplore = true
+      continue
+    }
+    if (!READ_ONLY_EXPLORE_BINS.has(bin)) return false
+    sawExplore = true
+  }
+  return sawExplore
+}
+
+export function buildPrimaryExploreOutsourceNudge(language: "zh" | "en"): string {
+  if (language === "en") {
+    return "[ab-mode EXPLORE TIP] Several broad read-only exploration calls in a row in the main Model A context. Offload wide search/read sweeps to the Model B `explore` subagent, and batch 3-6 parallel tool calls, to keep main-context tokens down."
+  }
+  return "[ab-mode EXPLORE TIP] 主会话已连续进行多次大范围只读探索。建议把宽泛的搜索/通读交给 Model B `explore` 子代理，并一次并行发起 3-6 个工具调用，节省 Model A 主上下文 token。"
+}
+
+export function buildContextWatermarkNudge(
+  language: "zh" | "en",
+  tier: 1 | 2,
+  totalTokens: number,
+): string {
+  const k = Math.max(0, Math.round(totalTokens / 1000))
+  if (tier === 2) {
+    if (language === "en") {
+      return `[ab-mode CONTEXT WATERMARK] Main session context is now ~${k}k tokens (>=220k). At this level, >5 min idle risks a full TTL cache miss (~$0.70+/step). After the current checkpoint, recommend \`/compact\` or \`/ab --new <next task>\`.`
+    }
+    return `[ab-mode CONTEXT WATERMARK] 当前主会话上下文已达 ~${k}k tokens（≥220k）。此水位下空闲超过 5 分钟可能触发整段 TTL 缓存失效（约 $0.70+/步）。当前检查点完成后，建议改用 \`/compact\` 或 \`/ab --new <新任务>\`。`
+  }
+  if (language === "en") {
+    return `[ab-mode CONTEXT WATERMARK] Main session context is now ~${k}k tokens (>=150k). Stay lean: delegate broad exploration to Model B \`explore\`, use \`grep\` + sliced \`read\` (offset/limit), and filter shell output with head/tail to stay under 200k.`
+  }
+  return `[ab-mode CONTEXT WATERMARK] 当前主会话上下文已达 ~${k}k tokens（≥150k）。请保持精简：大范围探索交给 Model B \`explore\`，用 \`grep\` + 分片 \`read\`（offset/limit）与 head/tail 过滤 shell 输出，把上下文控制在 200k 以下。`
 }
 
 // ---------------------------------------------------------------------------

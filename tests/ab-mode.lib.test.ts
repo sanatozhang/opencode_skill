@@ -718,3 +718,606 @@ test("shouldTriggerCoderSelfReflection: boundary matrix", () => {
     false,
   )
 })
+
+// ---- Verification matching v2, watchdog long-build/process pre-check, explore & watermark nudges ----
+import {
+  buildContextWatermarkNudge,
+  buildPrimaryExploreOutsourceNudge,
+  computeWatchdogStallThresholdMs,
+  extractExecFileStdout,
+  hasActiveBuildProcess,
+  isCoderVerifiedCleanForSpeedGuard,
+  isLongBuildCommand,
+  isReadOnlyExploreShell,
+  matchPlanVerifyCommands,
+} from "../plugins/ab-mode/lib.ts"
+
+test("matchPlanVerifyCommands: cd absolute vs relative, trailing slash, and workdir options", () => {
+  // 2026-12-17 regression: absolute cd vs relative plan cd
+  assert.equal(
+    matchPlanVerifyCommand("cd /abs/frontend && pnpm build", ["cd frontend && pnpm build"]),
+    "cd frontend && pnpm build",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/frontend/ && pnpm build", ["cd frontend && pnpm build"], {
+      repoRoot: "/repo",
+    }),
+    "cd frontend && pnpm build",
+  )
+  // Trailing slash in plan dir must not break suffix matching
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/frontend && pnpm test", ["cd frontend/ && pnpm test"], {
+      repoRoot: "/repo",
+    }),
+    "cd frontend/ && pnpm test",
+  )
+  // workdir fallback without a leading `cd`, with and without repoRoot
+  assert.equal(
+    matchPlanVerifyCommand("pnpm build", ["cd frontend && pnpm build"], {
+      workdir: "/repo/frontend",
+      repoRoot: "/repo",
+    }),
+    "cd frontend && pnpm build",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("pnpm build", ["cd frontend && pnpm build"], { workdir: "/repo/frontend" }),
+    "cd frontend && pnpm build",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("pnpm build", ["cd frontend && pnpm build"], {
+      workdir: "frontend",
+      repoRoot: "/repo",
+    }),
+    "cd frontend && pnpm build",
+  )
+  // No repoRoot must never crash (no path.resolve(undefined, ...))
+  assert.equal(matchPlanVerifyCommand("pnpm build", ["cd frontend && pnpm build"], {}), undefined)
+})
+
+test("matchPlanVerifyCommands: custom Section 7 script passes isVerifyCommand through workdir", () => {
+  const plan = ["cd frontend && ./scripts/verify.sh --fast"]
+  assert.equal(
+    isVerifyCommand("./scripts/verify.sh --fast", plan, { workdir: "/repo/frontend", repoRoot: "/repo" }),
+    true,
+  )
+  assert.equal(
+    isVerifyCommand("./scripts/verify.sh --fast", plan, { workdir: "/repo/backend", repoRoot: "/repo" }),
+    false,
+  )
+  assert.equal(isVerifyCommand("./scripts/verify.sh --fast", plan), false)
+})
+
+test("matchPlanVerifyCommands: wrapper stripping (pipefail, 2>&1, tail/head/grep/tee)", () => {
+  assert.equal(
+    matchPlanVerifyCommand("set -o pipefail; npm test 2>&1 | tail -n 30", ["npm test"]),
+    "npm test",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("set -euo pipefail && pnpm test 2>&1 | head -20", ["pnpm test"]),
+    "pnpm test",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/frontend && set -o pipefail; pnpm test 2>&1 | tail -n 30", [
+      "cd frontend && pnpm test",
+    ], { repoRoot: "/repo" }),
+    "cd frontend && pnpm test",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/frontend && pnpm test 2>&1 | grep -E 'passed|failed'", [
+      "cd frontend && pnpm test",
+    ], { repoRoot: "/repo" }),
+    "cd frontend && pnpm test",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/frontend && pnpm test | tee /tmp/test.log", [
+      "cd frontend && pnpm test",
+    ], { repoRoot: "/repo" }),
+    "cd frontend && pnpm test",
+  )
+})
+
+test("matchPlanVerifyCommands: multi-command chains return all matched plan commands", () => {
+  const plan = ["cd frontend && npm test", "cd frontend && npx tsc --noEmit"]
+  assert.deepEqual(
+    matchPlanVerifyCommands("cd /repo/frontend && npm test && npx tsc --noEmit", plan, {
+      repoRoot: "/repo",
+    }),
+    plan,
+  )
+  // Order-independent segments when exec uses workdir instead of cd
+  assert.deepEqual(
+    matchPlanVerifyCommands("npx tsc --noEmit && npm test", plan, {
+      workdir: "/repo/frontend",
+      repoRoot: "/repo",
+    }),
+    plan,
+  )
+  // Only one of the two plan commands ran
+  assert.deepEqual(
+    matchPlanVerifyCommands("cd /repo/frontend && npm test", plan, { repoRoot: "/repo" }),
+    [plan[0]],
+  )
+})
+
+test("matchPlanVerifyCommands: gradlew / pytest binary equivalences", () => {
+  assert.equal(
+    matchPlanVerifyCommand("/opt/android/gradlew :app:testDebugUnitTest", ["./gradlew :app:testDebugUnitTest"]),
+    "./gradlew :app:testDebugUnitTest",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd /repo/android && /opt/android/gradlew :app:testDebugUnitTest", [
+      "cd android && ./gradlew :app:testDebugUnitTest",
+    ], { repoRoot: "/repo" }),
+    "cd android && ./gradlew :app:testDebugUnitTest",
+  )
+  assert.equal(
+    matchPlanVerifyCommand(".venv/bin/pytest tests/", ["python3 -m pytest tests/"]),
+    "python3 -m pytest tests/",
+  )
+  assert.equal(
+    matchPlanVerifyCommand(".venv/bin/python -m pytest tests/", ["pytest tests/"]),
+    "pytest tests/",
+  )
+  assert.equal(
+    matchPlanVerifyCommand("python -m pytest -q", [".venv/bin/pytest -q"]),
+    ".venv/bin/pytest -q",
+  )
+})
+
+test("matchPlanVerifyCommands: wrong-directory and bare-fragment negatives", () => {
+  assert.equal(
+    matchPlanVerifyCommand("pnpm test", ["cd frontend && pnpm test"], {
+      workdir: "/repo/backend",
+      repoRoot: "/repo",
+    }),
+    undefined,
+  )
+  assert.equal(
+    matchPlanVerifyCommand("cd backend && pnpm test", ["cd frontend && pnpm test"], { repoRoot: "/repo" }),
+    undefined,
+  )
+  assert.equal(
+    isVerifyCommand("pnpm test", ["cd frontend && pnpm test"], {
+      workdir: "/repo/backend",
+      repoRoot: "/repo",
+    }),
+    true, // `pnpm test` is still a known verify tool; only plan-command matching is negative
+  )
+  assert.equal(matchPlanVerifyCommand("cd repo", ["cd repo && npm test"]), undefined)
+  assert.equal(matchPlanVerifyCommand("cd frontend && pnpm", ["cd frontend && pnpm test"]), undefined)
+  assert.equal(matchPlanVerifyCommand("npm run test", ["npm run test:unit"]), undefined)
+  assert.deepEqual(matchPlanVerifyCommands("", ["npm test"]), [])
+})
+
+test("isCoderVerifiedCleanForSpeedGuard: single vs parallel wave matrix", () => {
+  const passed = new Map<string, "passed" | "failed" | "unknown">([["npm test", "passed"]])
+
+  // Single coder missing one plan command -> false
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test", "npx tsc --noEmit"],
+      planVerifyObserved: passed,
+    }),
+    false,
+  )
+  // Single coder all passed -> true
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test"],
+      planVerifyObserved: passed,
+    }),
+    true,
+  )
+  // Parallel wave with 1 pass and 0 failed/unknown -> true
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test", "npx tsc --noEmit"],
+      planVerifyObserved: passed,
+      isParallelWave: true,
+    }),
+    true,
+  )
+  // Parallel wave with 0 observed -> false
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test", "npx tsc --noEmit"],
+      planVerifyObserved: new Map(),
+      isParallelWave: true,
+    }),
+    false,
+  )
+  // Parallel wave with 1 passed + 1 failed -> false
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test", "npx tsc --noEmit"],
+      planVerifyObserved: new Map<string, "passed" | "failed">([
+        ["npm test", "passed"],
+        ["npx tsc --noEmit", "failed"],
+      ]),
+      isParallelWave: true,
+    }),
+    false,
+  )
+  // Parallel wave with unknown observation -> false
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 2,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: ["npm test", "npx tsc --noEmit"],
+      planVerifyObserved: new Map<string, "passed" | "unknown">([
+        ["npm test", "passed"],
+        ["npx tsc --noEmit", "unknown"],
+      ]),
+      isParallelWave: true,
+    }),
+    false,
+  )
+  // Base requirement still applies: no edit / stale verify / non-passed status -> false
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 0,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: [],
+      planVerifyObserved: new Map(),
+    }),
+    false,
+  )
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 5,
+      lastVerifySeq: 3,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: [],
+      planVerifyObserved: new Map(),
+    }),
+    false,
+  )
+  // No plan commands + post-edit passed -> true
+  assert.equal(
+    isCoderVerifiedCleanForSpeedGuard({
+      lastEditSeq: 5,
+      lastVerifySeq: 6,
+      lastVerifyStatus: "passed",
+      planVerifyCommands: [],
+      planVerifyObserved: new Map(),
+    }),
+    true,
+  )
+})
+
+test("isLongBuildCommand & computeWatchdogStallThresholdMs", () => {
+  for (const cmd of [
+    "xcodebuild -scheme App test",
+    "cd ios && xcodebuild -workspace App.xcworkspace build",
+    "./gradlew :app:testDebug",
+    "gradle test",
+    "go test -race ./...",
+    "go build ./...",
+    "cargo build",
+    "cargo test --workspace",
+    "swift build",
+    "docker compose build",
+    "docker build -t app .",
+    "bazel test //...",
+    "mvn verify",
+    "cmake --build build",
+    "flutter test",
+    "pod install",
+    "npm run build",
+    "pnpm build",
+    "yarn build",
+  ]) {
+    assert.equal(isLongBuildCommand(cmd), true, cmd)
+  }
+  for (const cmd of ["pytest -q", "ls -la", "go test ./pkg", "npm test", "git status", ""]) {
+    assert.equal(isLongBuildCommand(cmd), false, cmd)
+  }
+
+  const base = {
+    isShell: true,
+    shellStallMs: 180_000,
+    longBuildStallMs: 600_000,
+    nonShellStallMs: 180_000,
+    timeoutGraceMs: 30_000,
+    maxStallMs: 900_000,
+  }
+  assert.equal(
+    computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "xcodebuild -scheme App test" }),
+    600_000,
+  )
+  assert.equal(
+    computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "./gradlew :app:testDebug" }),
+    600_000,
+  )
+  assert.equal(computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "go test -race ./..." }), 600_000)
+  assert.equal(computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "cargo build" }), 600_000)
+  assert.equal(computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "pytest -q" }), 180_000)
+  assert.equal(computeWatchdogStallThresholdMs({ ...base, activeShellCmd: "ls -la" }), 180_000)
+  assert.equal(
+    computeWatchdogStallThresholdMs({
+      ...base,
+      activeShellCmd: "xcodebuild -scheme App test",
+      activeToolTimeoutMs: 900_000,
+    }),
+    900_000,
+  )
+  assert.equal(
+    computeWatchdogStallThresholdMs({
+      ...base,
+      activeShellCmd: "pnpm test",
+      activeToolTimeoutMs: 200_000,
+    }),
+    230_000,
+  )
+  assert.equal(
+    computeWatchdogStallThresholdMs({
+      ...base,
+      activeShellCmd: "pnpm test",
+      activeToolTimeoutMs: 100_000,
+    }),
+    180_000,
+  )
+  assert.equal(
+    computeWatchdogStallThresholdMs({
+      ...base,
+      activeShellCmd: "xcodebuild -scheme App test",
+      activeToolTimeoutMs: 100_000,
+    }),
+    600_000,
+  )
+  assert.equal(
+    computeWatchdogStallThresholdMs({
+      ...base,
+      isShell: false,
+      nonShellStallMs: 123_000,
+      activeShellCmd: "xcodebuild",
+    }),
+    123_000,
+  )
+})
+
+test("hasActiveBuildProcess: CPU-active build processes only (zombies/idle/ps/bare node ignored)", () => {
+  const psHeader = "  PID  %CPU STAT COMM ARGS"
+  const line = (pid: number, pcpu: number, state: string, command: string) =>
+    `${pid} ${pcpu.toFixed(1)} ${state} ${command}`
+
+  // Active swift-frontend during xcodebuild -> true
+  assert.equal(
+    hasActiveBuildProcess(
+      [
+        psHeader,
+        line(12345, 42.5, "S+", "/Applications/Xcode.app/Contents/Developer/usr/bin/swift-frontend swift-frontend -frontend -c file.swift"),
+      ].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    true,
+  )
+  // Idle Gradle daemon (0.0% CPU) -> false
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(2200, 0.0, "S", "/usr/bin/java org.gradle.launcher.daemon.bootstrap.GradleDaemon")].join("\n"),
+      "./gradlew :app:testDebug",
+    ),
+    false,
+  )
+  // Active Gradle java process -> true
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(2201, 120.0, "S+", "/usr/bin/java org.gradle.launcher.daemon.bootstrap.GradleDaemon")].join("\n"),
+      "./gradlew :app:testDebug",
+    ),
+    true,
+  )
+  // Bare node for `npm run build` -> false (never match bare node)
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(3300, 5.0, "S+", "node /Users/me/app/server.js")].join("\n"),
+      "npm run build",
+    ),
+    false,
+  )
+  // Active vite for `pnpm build` -> true
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(3301, 18.2, "S+", "node /Users/me/app/node_modules/.bin/vite build")].join("\n"),
+      "pnpm build",
+    ),
+    true,
+  )
+  // Zombie (Z) and stopped (T) states -> false
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(4400, 55.0, "Z+", "swift-frontend -frontend")].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    false,
+  )
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(4401, 55.0, "T", "swift-frontend -frontend")].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    false,
+  )
+  // `ps` self line ignored -> false
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(5000, 12.0, "S+", "/bin/ps -eo pid,pcpu,state,comm,args")].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    false,
+  )
+  // Go test binary active -> true
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(6000, 25.0, "S+", "/var/folders/x/go-build123/b001/app.test -test.v")].join("\n"),
+      "go test -race ./...",
+    ),
+    true,
+  )
+  assert.equal(hasActiveBuildProcess("", "xcodebuild"), false)
+  assert.equal(hasActiveBuildProcess(psHeader, "ls -la"), false)
+})
+
+test("hasActiveBuildProcess: real macOS `ps -eo pid,pcpu,state,args` 4-column format", () => {
+  const psHeader = "  PID  %CPU STAT ARGS"
+  const line = (pid: number, pcpu: number, state: string, args: string) =>
+    `  ${pid} ${pcpu.toFixed(1)}  ${state} ${args}`
+
+  assert.equal(
+    hasActiveBuildProcess(
+      [
+        psHeader,
+        line(
+          12345,
+          48.3,
+          "S+",
+          "/Applications/Xcode.app/Contents/Developer/usr/bin/swift-frontend -frontend -c File.swift",
+        ),
+      ].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    true,
+  )
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(2200, 0.0, "S", "/usr/bin/java org.gradle.launcher.daemon.GradleDaemon")].join("\n"),
+      "./gradlew :app:testDebug",
+    ),
+    false,
+  )
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(5000, 9.0, "S+", "/bin/ps -eo pid,pcpu,state,args")].join("\n"),
+      "xcodebuild -scheme App test",
+    ),
+    false,
+  )
+  // 4-column node server process still never matches bare node for npm build
+  assert.equal(
+    hasActiveBuildProcess(
+      [psHeader, line(3300, 5.0, "S+", "node /Users/me/app/server.js")].join("\n"),
+      "npm run build",
+    ),
+    false,
+  )
+})
+
+test("extractExecFileStdout: promisified execFile `{stdout,stderr}` object + real ps output (R2-1)", async () => {
+  assert.equal(extractExecFileStdout("plain"), "plain")
+  assert.equal(
+    extractExecFileStdout({ stdout: "  PID  %CPU STAT ARGS\n  1 0.1 Ss /sbin/launchd", stderr: "" }),
+    "  PID  %CPU STAT ARGS\n  1 0.1 Ss /sbin/launchd",
+  )
+  assert.equal(extractExecFileStdout({ stdout: Buffer.from("x") }), "")
+  assert.equal(extractExecFileStdout({}), "")
+  assert.equal(extractExecFileStdout(null), "")
+  assert.equal(extractExecFileStdout(undefined), "")
+  assert.equal(extractExecFileStdout(42), "")
+
+  // Real `ps -eo pid,pcpu,state,args` with the same options as server.readPsSnapshot:
+  // promisify(execFile) resolves to an object (not a string), maxBuffer is accepted, and stdout parses.
+  const { execFile } = await import("node:child_process")
+  const { promisify } = await import("node:util")
+  const res = await promisify(execFile)("ps", ["-eo", "pid,pcpu,state,args"], {
+    timeout: 2000,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  assert.equal(typeof res, "object")
+  const stdout = extractExecFileStdout(res)
+  assert.ok(stdout.includes("PID"))
+  assert.ok(stdout.includes("ARGS"))
+  assert.equal(hasActiveBuildProcess(stdout, "ls -la"), false)
+})
+
+test("EFFORT_PRESETS: asymmetric reviewStepBudgetB keeps reviewStepBudget backward-compatible", () => {
+  assert.equal(EFFORT_PRESETS.low.reviewStepBudget, 5)
+  assert.equal(EFFORT_PRESETS.medium.reviewStepBudget, 6)
+  assert.equal(EFFORT_PRESETS.high.reviewStepBudget, 9)
+  assert.equal(EFFORT_PRESETS.low.reviewStepBudgetB, 6)
+  assert.equal(EFFORT_PRESETS.medium.reviewStepBudgetB, 9)
+  assert.equal(EFFORT_PRESETS.high.reviewStepBudgetB, 12)
+})
+
+test("isReadOnlyExploreShell: read-only inspection true; diff/status/verify/writes false", () => {
+  for (const cmd of [
+    'rg "foo" src',
+    "ls -la",
+    "cat package.json",
+    "head -n 40 src/a.ts",
+    "sed -n '1,40p' src/a.ts",
+    "find src -name '*.ts'",
+    "git log --oneline -5",
+    "git show HEAD --stat",
+    "git grep foo",
+    "cd app && rg foo",
+    "rg foo src | head -20",
+  ]) {
+    assert.equal(isReadOnlyExploreShell(cmd), true, cmd)
+  }
+  for (const cmd of [
+    "git diff -- src/a.ts",
+    "git status",
+    "pytest -q",
+    "npm test",
+    "rm -rf build",
+    "git branch -D feature",
+    "echo hi > src/a.ts",
+    "",
+  ]) {
+    assert.equal(isReadOnlyExploreShell(cmd), false, cmd)
+  }
+})
+
+test("buildPrimaryExploreOutsourceNudge & buildContextWatermarkNudge: bilingual tiers", () => {
+  const exploreZh = buildPrimaryExploreOutsourceNudge("zh")
+  const exploreEn = buildPrimaryExploreOutsourceNudge("en")
+  for (const text of [exploreZh, exploreEn]) {
+    assert.ok(text.includes("[ab-mode EXPLORE TIP]"))
+    assert.ok(text.includes("explore"))
+    assert.ok(text.includes("3-6"))
+  }
+  assert.ok(exploreZh.includes("主上下文"))
+  assert.ok(exploreEn.includes("parallel tool calls"))
+
+  const t1Zh = buildContextWatermarkNudge("zh", 1, 155_000)
+  const t1En = buildContextWatermarkNudge("en", 1, 155_000)
+  assert.ok(t1Zh.includes("≥150k") || t1Zh.includes("150k"))
+  assert.ok(t1Zh.includes("explore"))
+  assert.ok(t1Zh.includes("155k"))
+  assert.ok(t1En.includes(">=150k") || t1En.includes("150k"))
+  assert.ok(t1En.includes("explore"))
+  assert.ok(t1En.includes("200k"))
+
+  const t2Zh = buildContextWatermarkNudge("zh", 2, 230_000)
+  const t2En = buildContextWatermarkNudge("en", 2, 230_000)
+  assert.ok(t2Zh.includes("220k"))
+  assert.ok(t2Zh.includes("TTL 缓存"))
+  assert.ok(t2Zh.includes("$0.70+"))
+  assert.ok(t2Zh.includes("/compact"))
+  assert.ok(t2Zh.includes("/ab --new"))
+  assert.ok(t2En.includes("220k"))
+  assert.ok(t2En.includes("TTL cache"))
+  assert.ok(t2En.includes("$0.70+"))
+  assert.ok(t2En.includes("/compact"))
+  assert.ok(t2En.includes("/ab --new"))
+  assert.notEqual(t1En, t2En)
+})
